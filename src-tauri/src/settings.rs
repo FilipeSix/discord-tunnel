@@ -1,0 +1,90 @@
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TunnelMode {
+    Quick,
+    WireGuard,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum TransportMode {
+    Proxy,
+    Tun,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AppSettings {
+    pub mode: TunnelMode,
+    pub transport: TransportMode,
+    pub country: String,
+    pub auto_restart_discord: bool,
+    pub wireguard_conf_raw: Option<String>,
+    pub wireguard_label: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            mode: TunnelMode::Quick,
+            transport: TransportMode::Proxy,
+            country: "AUTO".to_string(),
+            auto_restart_discord: true,
+            wireguard_conf_raw: None,
+            wireguard_label: None,
+        }
+    }
+}
+
+pub fn load_settings(path: &Path) -> AppSettings {
+    match std::fs::read_to_string(path) {
+        Ok(raw) => serde_json::from_str::<AppSettings>(&raw).unwrap_or_default(),
+        Err(_) => AppSettings::default(),
+    }
+}
+
+pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let serialized = serde_json::to_string_pretty(settings)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+    std::fs::write(&tmp, serialized)?;
+    std::fs::rename(&tmp, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn returns_defaults_when_file_missing_or_corrupt_and_roundtrips_saved_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested").join("settings.json");
+
+        let def = load_settings(&path);
+        assert_eq!(def.mode, TunnelMode::Quick);
+        assert_eq!(def.transport, TransportMode::Proxy);
+        assert_eq!(def.country, "AUTO");
+        assert!(def.auto_restart_discord);
+
+        let updated = AppSettings {
+            mode: TunnelMode::WireGuard,
+            transport: TransportMode::Tun,
+            country: "US".to_string(),
+            auto_restart_discord: false,
+            wireguard_conf_raw: Some("[Interface]\nPrivateKey=x=".to_string()),
+            wireguard_label: Some("us-free-01.conf".to_string()),
+        };
+        save_settings(&path, &updated).expect("save should succeed");
+        let loaded = load_settings(&path);
+        assert_eq!(loaded, updated);
+
+        std::fs::write(&path, "{broken json").unwrap();
+        assert_eq!(load_settings(&path), AppSettings::default());
+    }
+}

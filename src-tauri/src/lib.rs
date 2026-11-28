@@ -1,3 +1,5 @@
+pub mod discord;
+pub mod settings;
 pub mod singbox_config;
 pub mod vpngate;
 pub mod wireguard;
