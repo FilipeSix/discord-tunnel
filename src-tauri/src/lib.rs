@@ -1,3 +1,4 @@
+pub mod singbox_config;
 pub mod vpngate;
 pub mod wireguard;
 
