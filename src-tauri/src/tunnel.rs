@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
+use std::fs::File;
 use std::io;
 use std::net::{IpAddr, TcpListener};
 use std::os::windows::ffi::OsStrExt;
@@ -51,6 +52,32 @@ pub enum TunnelState {
     },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QuickServerSummary {
+    pub hostname: String,
+    pub ip: String,
+    pub country_short: String,
+    pub country_long: String,
+    pub speed_mbps: u64,
+    pub ping_ms: u32,
+    pub protocol: String,
+}
+
+impl From<&VpnGateServer> for QuickServerSummary {
+    fn from(s: &VpnGateServer) -> Self {
+        Self {
+            hostname: s.hostname.clone(),
+            ip: s.ip.clone(),
+            country_short: s.country_short.clone(),
+            country_long: s.country_long.clone(),
+            speed_mbps: s.speed_bps / 1_000_000,
+            ping_ms: s.ping_ms,
+            protocol: s.openvpn.network.to_ascii_uppercase(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IpCheckResult {
     pub ip: String,
@@ -78,8 +105,9 @@ struct RawIpResponse {
 }
 
 pub fn classify_exit_ip_response(json_body: &str) -> Result<IpCheckResult, ExitIpError> {
-    let parsed: RawIpResponse = serde_json::from_str(json_body)
-        .map_err(|_| ExitIpError::InvalidResponse("Resposta inválida ao verificar o IP de saída.".to_string()))?;
+    let parsed: RawIpResponse = serde_json::from_str(json_body).map_err(|_| {
+        ExitIpError::InvalidResponse("Resposta inválida ao verificar o IP de saída.".to_string())
+    })?;
     let ip = parsed.ip.unwrap_or_default().trim().to_string();
     let country = parsed
         .country
@@ -109,6 +137,49 @@ pub fn parse_and_validate_exit_ip(json_body: &str) -> Result<IpCheckResult, Stri
 pub fn pick_free_loopback_port() -> io::Result<u16> {
     let listener = TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    let lines: Vec<String> = text
+        .lines()
+        .map(|l| l.trim_end().to_string())
+        .filter(|l| !l.is_empty())
+        .collect();
+    if lines.len() <= max_lines {
+        lines
+    } else {
+        lines[lines.len() - max_lines..].to_vec()
+    }
+}
+
+pub fn select_quick_candidates(
+    ranked: &[VpnGateServer],
+    skipped: &[String],
+    preferred_hostname: Option<&str>,
+) -> Vec<VpnGateServer> {
+    let mut out = Vec::new();
+    if let Some(pref) = preferred_hostname {
+        if let Some(found) = ranked.iter().find(|s| s.hostname == pref) {
+            out.push(found.clone());
+        }
+    }
+    for s in ranked {
+        if preferred_hostname == Some(s.hostname.as_str()) {
+            continue;
+        }
+        if !skipped.contains(&s.hostname) {
+            out.push(s.clone());
+        }
+    }
+    if out.is_empty() {
+        ranked.to_vec()
+    } else {
+        out
+    }
 }
 
 pub fn find_singbox_binary(binaries_dir: &Path) -> Result<PathBuf, String> {
@@ -142,6 +213,7 @@ pub fn build_tun_runner_script(
     singbox: &Path,
     cfg_path: &Path,
     workdir: &Path,
+    log_path: &Path,
 ) -> String {
     format!(
         r#"$ErrorActionPreference = 'Stop'
@@ -150,8 +222,9 @@ $StopFlag = {stop}
 $Singbox = {singbox}
 $Cfg = {cfg}
 $WorkDir = {workdir}
+$LogFile = {log_file}
 $QuotedCfg = '"' + $Cfg.Replace('"', '\"') + '"'
-$Proc = Start-Process -FilePath $Singbox -ArgumentList @('run', '-c', $QuotedCfg) -WorkingDirectory $WorkDir -PassThru -WindowStyle Hidden
+$Proc = Start-Process -FilePath $Singbox -ArgumentList @('run', '-c', $QuotedCfg) -WorkingDirectory $WorkDir -RedirectStandardError $LogFile -PassThru -WindowStyle Hidden
 try {{
     while (-not $Proc.HasExited) {{
         if (Test-Path -LiteralPath $StopFlag) {{ break }}
@@ -169,6 +242,7 @@ try {{
         singbox = ps_single_quoted(singbox),
         cfg = ps_single_quoted(cfg_path),
         workdir = ps_single_quoted(workdir),
+        log_file = ps_single_quoted(log_path),
     )
 }
 
@@ -258,6 +332,7 @@ struct TunnelInner {
     active: Option<ActiveProcess>,
     cached_vpngate: Option<(Instant, Vec<VpnGateServer>)>,
     tried_hosts: Vec<String>,
+    last_log_path: Option<PathBuf>,
 }
 
 #[derive(Clone)]
@@ -283,6 +358,32 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
     parts.join(" -> ")
 }
 
+async fn measure_tcp_ping_ms(host: &str, port: u16) -> Option<u64> {
+    let start = Instant::now();
+    let res = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((host, port))).await;
+    match res {
+        Ok(Ok(_stream)) => Some(start.elapsed().as_millis().max(1) as u64),
+        _ => None,
+    }
+}
+
+fn cleanup_old_logs(runtime_dir: &Path, keep: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == keep {
+            continue;
+        }
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with("singbox-") && name.ends_with(".log") {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 impl TunnelManager {
     pub fn new() -> Self {
         Self {
@@ -291,6 +392,7 @@ impl TunnelManager {
                 active: None,
                 cached_vpngate: None,
                 tried_hosts: Vec::new(),
+                last_log_path: None,
             })),
             op_lock: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
@@ -299,6 +401,23 @@ impl TunnelManager {
 
     pub async fn state(&self) -> TunnelState {
         self.inner.lock().await.state.clone()
+    }
+
+    pub async fn recent_logs(&self, max_lines: usize) -> Vec<String> {
+        let log_path = self.inner.lock().await.last_log_path.clone();
+        match log_path {
+            Some(path) => read_tail_lines(&path, max_lines),
+            None => Vec::new(),
+        }
+    }
+
+    pub async fn list_quick_servers(
+        &self,
+        preferred_country: &str,
+    ) -> Result<Vec<QuickServerSummary>, String> {
+        let servers = self.get_vpngate_servers().await?;
+        let ranked = rank_servers(&servers, preferred_country);
+        Ok(ranked.iter().take(12).map(QuickServerSummary::from).collect())
     }
 
     pub async fn disconnect(&self) -> TunnelState {
@@ -324,7 +443,11 @@ impl TunnelManager {
         guard.state = TunnelState::Disconnected;
     }
 
-    async fn set_state(&self, state: TunnelState, on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>) {
+    async fn set_state(
+        &self,
+        state: TunnelState,
+        on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) {
         self.inner.lock().await.state = state.clone();
         on_state(state);
     }
@@ -379,7 +502,9 @@ impl TunnelManager {
 
         let servers = parse_vpngate_csv(&body);
         if servers.is_empty() {
-            return Err("Nenhum servidor gratuito fora do Brasil disponível no VPNGate agora.".to_string());
+            return Err(
+                "Nenhum servidor gratuito fora do Brasil disponível no VPNGate agora.".to_string(),
+            );
         }
 
         let mut guard = self.inner.lock().await;
@@ -393,34 +518,73 @@ impl TunnelManager {
         binaries_dir: &Path,
         runtime_dir: &Path,
         rotate_server: bool,
+        preferred_hostname: Option<String>,
         on_state: F,
     ) -> Result<TunnelState, String>
     where
         F: Fn(TunnelState) + Send + Sync + 'static,
     {
         let on_state: Arc<dyn Fn(TunnelState) + Send + Sync> = Arc::new(on_state);
+        self.connect_with_callback(
+            settings,
+            binaries_dir,
+            runtime_dir,
+            rotate_server,
+            preferred_hostname,
+            on_state,
+        )
+        .await
+    }
+
+    async fn connect_with_callback(
+        &self,
+        settings: &AppSettings,
+        binaries_dir: &Path,
+        runtime_dir: &Path,
+        rotate_server: bool,
+        preferred_hostname: Option<String>,
+        on_state: Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) -> Result<TunnelState, String> {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
 
-        // Clean up any previous process before starting a new session
         let prev = self.inner.lock().await.active.take();
         if let Some(mut proc) = prev {
             let _ = tokio::task::spawn_blocking(move || proc.terminate()).await;
         }
 
         let result = self
-            .connect_locked(settings, binaries_dir, runtime_dir, rotate_server, gen, &on_state)
+            .connect_locked(
+                settings,
+                binaries_dir,
+                runtime_dir,
+                rotate_server,
+                preferred_hostname.as_deref(),
+                gen,
+                &on_state,
+            )
             .await;
 
         match result {
             Ok(connected) => {
-                self.spawn_exit_watcher(gen, Arc::clone(&on_state));
+                self.spawn_exit_watcher(
+                    gen,
+                    settings.clone(),
+                    binaries_dir.to_path_buf(),
+                    runtime_dir.to_path_buf(),
+                    Arc::clone(&on_state),
+                );
                 Ok(connected)
             }
             Err(err) => {
                 if self.generation.load(Ordering::SeqCst) == gen {
-                    self.set_state(TunnelState::Error { message: err.clone() }, &on_state)
-                        .await;
+                    self.set_state(
+                        TunnelState::Error {
+                            message: err.clone(),
+                        },
+                        &on_state,
+                    )
+                    .await;
                 }
                 Err(err)
             }
@@ -430,18 +594,20 @@ impl TunnelManager {
     fn spawn_exit_watcher(
         &self,
         gen: u64,
+        settings: AppSettings,
+        binaries_dir: PathBuf,
+        runtime_dir: PathBuf,
         on_state: Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) {
-        let inner = Arc::clone(&self.inner);
-        let generation = Arc::clone(&self.generation);
+        let manager = self.clone();
         tokio::spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
-                if generation.load(Ordering::SeqCst) != gen {
+                if manager.generation.load(Ordering::SeqCst) != gen {
                     break;
                 }
-                let mut guard = inner.lock().await;
-                if generation.load(Ordering::SeqCst) != gen {
+                let mut guard = manager.inner.lock().await;
+                if manager.generation.load(Ordering::SeqCst) != gen {
                     break;
                 }
                 let crashed = guard
@@ -453,24 +619,45 @@ impl TunnelManager {
                     if let Some(mut proc) = guard.active.take() {
                         proc.terminate();
                     }
-                    let err_state = TunnelState::Error {
-                        message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar servidor ou reconecte.".to_string(),
-                    };
-                    guard.state = err_state.clone();
-                    drop(guard);
-                    on_state(err_state);
+                    if settings.auto_reconnect && settings.transport == TransportMode::Proxy {
+                        let reconnecting = TunnelState::Connecting {
+                            step: "Conexão caiu — reconectando automaticamente...".to_string(),
+                        };
+                        guard.state = reconnecting.clone();
+                        drop(guard);
+                        on_state(reconnecting);
+                        let _ = manager
+                            .connect_with_callback(
+                                &settings,
+                                &binaries_dir,
+                                &runtime_dir,
+                                true,
+                                None,
+                                Arc::clone(&on_state),
+                            )
+                            .await;
+                    } else {
+                        let err_state = TunnelState::Error {
+                            message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar servidor ou reconecte.".to_string(),
+                        };
+                        guard.state = err_state.clone();
+                        drop(guard);
+                        on_state(err_state);
+                    }
                     break;
                 }
             }
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn connect_locked(
         &self,
         settings: &AppSettings,
         binaries_dir: &Path,
         runtime_dir: &Path,
         rotate_server: bool,
+        preferred_hostname: Option<&str>,
         gen: u64,
         on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) -> Result<TunnelState, String> {
@@ -487,6 +674,7 @@ impl TunnelManager {
                     binaries_dir,
                     runtime_dir,
                     rotate_server,
+                    preferred_hostname,
                     gen,
                     on_state,
                 )
@@ -507,6 +695,7 @@ impl TunnelManager {
         binaries_dir: &Path,
         runtime_dir: &Path,
         rotate_server: bool,
+        preferred_hostname: Option<&str>,
         gen: u64,
         on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) -> Result<TunnelState, String> {
@@ -523,24 +712,18 @@ impl TunnelManager {
 
         let skipped: Vec<String> = {
             let mut guard = self.inner.lock().await;
-            if !rotate_server {
+            if !rotate_server && preferred_hostname.is_none() {
                 guard.tried_hosts.clear();
             }
             guard.tried_hosts.clone()
         };
 
-        let mut candidates: Vec<VpnGateServer> = ranked
-            .iter()
-            .filter(|s| !skipped.contains(&s.hostname))
-            .cloned()
-            .collect();
-
+        let mut candidates = select_quick_candidates(&ranked, &skipped, preferred_hostname);
         if candidates.is_empty() {
             self.inner.lock().await.tried_hosts.clear();
             candidates = ranked;
         }
 
-        // In elevated TUN mode, try 1 server per click to avoid repeated UAC prompts
         let attempt_cap = match settings.transport {
             TransportMode::Proxy => 3,
             TransportMode::Tun => 1,
@@ -552,7 +735,11 @@ impl TunnelManager {
             if self.generation.load(Ordering::SeqCst) != gen {
                 return Err("Conexão cancelada.".to_string());
             }
-            self.inner.lock().await.tried_hosts.push(server.hostname.clone());
+            self.inner
+                .lock()
+                .await
+                .tried_hosts
+                .push(server.hostname.clone());
 
             self.set_state(
                 TunnelState::Connecting {
@@ -598,6 +785,8 @@ impl TunnelManager {
                     settings.mode,
                     settings.transport,
                     &server.hostname,
+                    (&server.openvpn.server, server.openvpn.server_port),
+                    Some(server.ping_ms as u64),
                     gen,
                     idx,
                 )
@@ -671,6 +860,8 @@ impl TunnelManager {
                 settings.mode,
                 settings.transport,
                 &label,
+                (&wg.endpoint_host, wg.endpoint_port),
+                None,
                 gen,
                 0,
             )
@@ -691,11 +882,17 @@ impl TunnelManager {
         mode: TunnelMode,
         transport: TransportMode,
         server_name: &str,
+        ping_target: (&str, u16),
+        reported_ping_ms: Option<u64>,
         gen: u64,
         attempt: usize,
     ) -> Result<TunnelState, String> {
         let session_id = format!("{gen}-{attempt}");
         let cfg_path = runtime_dir.join(format!("config-{session_id}.json"));
+        let log_path = runtime_dir.join(format!("singbox-{session_id}.log"));
+        cleanup_old_logs(runtime_dir, &log_path);
+        self.inner.lock().await.last_log_path = Some(log_path.clone());
+
         let cfg_text = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Falha ao serializar config sing-box: {e}"))?;
         std::fs::write(&cfg_path, cfg_text)
@@ -717,10 +914,17 @@ impl TunnelManager {
         }
 
         let mut active = match transport {
-            TransportMode::Proxy => spawn_direct_singbox(singbox, binaries_dir, &cfg_path)?,
-            TransportMode::Tun => {
-                spawn_elevated_tun_singbox(singbox, binaries_dir, runtime_dir, &cfg_path, &session_id)?
+            TransportMode::Proxy => {
+                spawn_direct_singbox(singbox, binaries_dir, &cfg_path, &log_path)?
             }
+            TransportMode::Tun => spawn_elevated_tun_singbox(
+                singbox,
+                binaries_dir,
+                runtime_dir,
+                &cfg_path,
+                &log_path,
+                &session_id,
+            )?,
         };
 
         let mut ready = false;
@@ -752,11 +956,17 @@ impl TunnelManager {
         }
 
         match verify_exit_ip_via_socks5(probe_port).await {
-            Ok((ip_res, latency_ms)) => {
+            Ok((ip_res, http_latency_ms)) => {
                 if self.generation.load(Ordering::SeqCst) != gen {
                     active.terminate();
                     return Err("Conexão cancelada.".to_string());
                 }
+                // Measure real TCP RTT to the VPN node (or use probe RTT / server ping)
+                let real_latency_ms = measure_tcp_ping_ms(ping_target.0, ping_target.1)
+                    .await
+                    .or(reported_ping_ms.filter(|&p| p > 0 && p < 900))
+                    .unwrap_or(http_latency_ms);
+
                 let proxy_port = match transport {
                     TransportMode::Proxy => Some(probe_port),
                     TransportMode::Tun => None,
@@ -765,7 +975,7 @@ impl TunnelManager {
                     exit_ip: ip_res.ip,
                     country: ip_res.country,
                     server_name: server_name.to_string(),
-                    latency_ms,
+                    latency_ms: real_latency_ms,
                     mode,
                     transport,
                     proxy_port,
@@ -788,8 +998,13 @@ fn spawn_direct_singbox(
     singbox: &Path,
     binaries_dir: &Path,
     cfg_path: &Path,
+    log_path: &Path,
 ) -> Result<ActiveProcess, String> {
     let job = KillOnCloseJob::new().map_err(|e| format!("Falha ao criar Win32 Job Object: {e}"))?;
+    let stderr_stdio = File::create(log_path)
+        .map(Stdio::from)
+        .unwrap_or_else(|_| Stdio::null());
+
     let mut child = Command::new(singbox)
         .args(["run", "-c"])
         .arg(cfg_path)
@@ -797,7 +1012,7 @@ fn spawn_direct_singbox(
         .creation_flags(CREATE_NO_WINDOW)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(stderr_stdio)
         .spawn()
         .map_err(|e| format!("Falha ao iniciar sing-box: {e}"))?;
     if let Err(e) = job.assign(&child) {
@@ -817,6 +1032,7 @@ fn spawn_elevated_tun_singbox(
     binaries_dir: &Path,
     runtime_dir: &Path,
     cfg_path: &Path,
+    log_path: &Path,
     session_id: &str,
 ) -> Result<ActiveProcess, String> {
     let stop_flag = runtime_dir.join(format!("tun-stop-{session_id}.flag"));
@@ -824,7 +1040,14 @@ fn spawn_elevated_tun_singbox(
     let runner_script = runtime_dir.join(format!("tun-runner-{session_id}.ps1"));
     let gui_pid = std::process::id();
 
-    let script = build_tun_runner_script(gui_pid, &stop_flag, singbox, cfg_path, binaries_dir);
+    let script = build_tun_runner_script(
+        gui_pid,
+        &stop_flag,
+        singbox,
+        cfg_path,
+        binaries_dir,
+        log_path,
+    );
     std::fs::write(&runner_script, script)
         .map_err(|e| format!("Falha ao preparar script TUN elevado: {e}"))?;
 
@@ -842,7 +1065,7 @@ fn spawn_elevated_tun_singbox(
     sei.lpVerb = verb.as_ptr();
     sei.lpFile = file.as_ptr();
     sei.lpParameters = params.as_ptr();
-    sei.nShow = 0; // SW_HIDE
+    sei.nShow = 0;
 
     let ok = unsafe { ShellExecuteExW(&mut sei) };
     if ok == 0 {
@@ -897,7 +1120,6 @@ async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u6
     let endpoints = ["https://ipinfo.io/json", "https://api.country.is/"];
     let mut last_err = "Sem resposta do servidor de verificação de IP.".to_string();
 
-    // OpenVPN/WireGuard handshake can take 2-5s after sing-box opens the local port.
     for round in 0..3 {
         if round > 0 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
@@ -985,6 +1207,52 @@ mod tests {
     }
 
     #[test]
+    fn reads_tail_lines_from_log_file_and_handles_missing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let log_path = dir.path().join("singbox.log");
+        assert!(read_tail_lines(&log_path, 50).is_empty());
+
+        let content = (1..=10)
+            .map(|i| format!("line-{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&log_path, content).unwrap();
+        assert_eq!(
+            read_tail_lines(&log_path, 3),
+            vec!["line-8", "line-9", "line-10"]
+        );
+    }
+
+    #[test]
+    fn prioritizes_explicitly_selected_hostname_in_quick_candidates() {
+        let make = |host: &str, cc: &str| VpnGateServer {
+            hostname: host.to_string(),
+            ip: "1.2.3.4".to_string(),
+            ping_ms: 40,
+            speed_bps: 100_000_000,
+            country_long: cc.to_string(),
+            country_short: cc.to_string(),
+            openvpn: crate::vpngate::OpenVpnConfig {
+                server: "1.2.3.4".to_string(),
+                server_port: 443,
+                network: "udp".to_string(),
+                data_ciphers: vec!["AES-128-CBC".to_string()],
+                auth: "SHA1".to_string(),
+                ca_pem: String::new(),
+                client_cert_pem: String::new(),
+                client_key_pem: String::new(),
+            },
+        };
+        let ranked = vec![make("ar-1", "AR"), make("us-2", "US"), make("jp-3", "JP")];
+        let picked = select_quick_candidates(&ranked, &[], Some("us-2"));
+        assert_eq!(picked[0].hostname, "us-2");
+
+        let summary = QuickServerSummary::from(&ranked[1]);
+        assert_eq!(summary.hostname, "us-2");
+        assert_eq!(summary.speed_mbps, 100);
+    }
+
+    #[test]
     fn tun_runner_script_safely_escapes_spaces_quotes_and_dollar_injection() {
         let script = build_tun_runner_script(
             4321,
@@ -992,11 +1260,13 @@ mod tests {
             Path::new(r"C:\Program Files\Discord Tunnel\sing-box.exe"),
             Path::new(r"C:\Users\João Silva\AppData\Roaming\config.json"),
             Path::new(r"C:\Program Files\Discord Tunnel"),
+            Path::new(r"C:\Users\João Silva\AppData\Roaming\singbox.log"),
         );
         assert!(script.contains(r"$StopFlag = 'C:\Users\João Silva\O''Brien $(calc)\stop.flag'"));
         assert!(script.contains(r"$Cfg = 'C:\Users\João Silva\AppData\Roaming\config.json'"));
+        assert!(script.contains(r"$LogFile = 'C:\Users\João Silva\AppData\Roaming\singbox.log'"));
         assert!(!script.contains(r#"@("run", "-c", $Cfg)"#));
-        assert!(script.contains(r#"('"' + $Cfg"#) || script.contains(r#"'\"' + $Cfg"#) || script.contains(r#"$QuotedCfg = '"' + $Cfg"#));
+        assert!(script.contains(r#"$QuotedCfg = '"' + $Cfg"#));
     }
 
     #[test]
@@ -1021,7 +1291,7 @@ mod tests {
             ..AppSettings::default()
         };
         let res = manager
-            .connect(&settings, dir.path(), dir.path(), false, |_| {})
+            .connect(&settings, dir.path(), dir.path(), false, None, |_| {})
             .await;
         assert!(res.is_err());
         assert!(matches!(manager.state().await, TunnelState::Error { .. }));
@@ -1059,8 +1329,14 @@ mod tests {
 
         let observed = Arc::new(std::sync::Mutex::new(None::<TunnelState>));
         let obs_clone = Arc::clone(&observed);
+        let dir = tempfile::tempdir().unwrap();
+        let mut settings = AppSettings::default();
+        settings.auto_reconnect = false;
         manager.spawn_exit_watcher(
             gen,
+            settings,
+            dir.path().to_path_buf(),
+            dir.path().to_path_buf(),
             Arc::new(move |st| {
                 *obs_clone.lock().unwrap() = Some(st);
             }),
@@ -1093,7 +1369,7 @@ mod tests {
         let rt = tempfile::tempdir().unwrap();
         let settings = AppSettings::default();
         let state = manager
-            .connect(&settings, &bins, rt.path(), false, |_| {})
+            .connect(&settings, &bins, rt.path(), false, None, |_| {})
             .await
             .expect("live quick proxy connect must succeed");
         println!("CONNECTED_STATE={state:?}");

@@ -15,6 +15,10 @@ pub enum TransportMode {
     Tun,
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
@@ -24,6 +28,12 @@ pub struct AppSettings {
     pub auto_restart_discord: bool,
     pub wireguard_conf_raw: Option<String>,
     pub wireguard_label: Option<String>,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+    #[serde(default)]
+    pub start_with_windows: bool,
+    #[serde(default)]
+    pub auto_connect_on_start: bool,
 }
 
 impl Default for AppSettings {
@@ -35,6 +45,9 @@ impl Default for AppSettings {
             auto_restart_discord: true,
             wireguard_conf_raw: None,
             wireguard_label: None,
+            auto_reconnect: true,
+            start_with_windows: false,
+            auto_connect_on_start: false,
         }
     }
 }
@@ -71,6 +84,9 @@ mod tests {
         assert_eq!(def.transport, TransportMode::Proxy);
         assert_eq!(def.country, "AUTO");
         assert!(def.auto_restart_discord);
+        assert!(def.auto_reconnect);
+        assert!(!def.start_with_windows);
+        assert!(!def.auto_connect_on_start);
 
         let updated = AppSettings {
             mode: TunnelMode::WireGuard,
@@ -79,6 +95,9 @@ mod tests {
             auto_restart_discord: false,
             wireguard_conf_raw: Some("[Interface]\nPrivateKey=x=".to_string()),
             wireguard_label: Some("us-free-01.conf".to_string()),
+            auto_reconnect: false,
+            start_with_windows: true,
+            auto_connect_on_start: true,
         };
         save_settings(&path, &updated).expect("save should succeed");
         let loaded = load_settings(&path);
@@ -86,5 +105,26 @@ mod tests {
 
         std::fs::write(&path, "{broken json").unwrap();
         assert_eq!(load_settings(&path), AppSettings::default());
+    }
+
+    #[test]
+    fn loads_legacy_settings_json_filling_new_fields_with_defaults() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let legacy = r#"{
+            "mode": "quick",
+            "transport": "tun",
+            "country": "AR",
+            "autoRestartDiscord": true,
+            "wireguardConfRaw": null,
+            "wireguardLabel": null
+        }"#;
+        std::fs::write(&path, legacy).unwrap();
+        let loaded = load_settings(&path);
+        assert_eq!(loaded.transport, TransportMode::Tun);
+        assert_eq!(loaded.country, "AR");
+        assert!(loaded.auto_reconnect);
+        assert!(!loaded.start_with_windows);
+        assert!(!loaded.auto_connect_on_start);
     }
 }

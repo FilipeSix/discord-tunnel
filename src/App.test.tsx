@@ -2,7 +2,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 import type { TunnelApi } from './api';
-import type { AppSettings, DiscordInstallation, TunnelState } from './types';
+import type {
+  AppSettings,
+  DiscordInstallation,
+  QuickServerSummary,
+  TunnelState,
+} from './types';
 
 function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
   const defaultSettings: AppSettings = {
@@ -12,6 +17,9 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     autoRestartDiscord: true,
     wireguardConfRaw: null,
     wireguardLabel: null,
+    autoReconnect: true,
+    startWithWindows: false,
+    autoConnectOnStart: false,
   };
   const installs: DiscordInstallation[] = [
     {
@@ -19,6 +27,26 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
       exeName: 'Discord.exe',
       exePath: 'C:\\Users\\Test\\AppData\\Local\\Discord\\app-1.0.9270\\Discord.exe',
       running: true,
+    },
+  ];
+  const sampleServers: QuickServerSummary[] = [
+    {
+      hostname: 'ar-fast',
+      ip: '186.22.54.113',
+      countryShort: 'AR',
+      countryLong: 'Argentina',
+      speedMbps: 111,
+      pingMs: 35,
+      protocol: 'UDP',
+    },
+    {
+      hostname: 'us-stable',
+      ip: '198.51.100.10',
+      countryShort: 'US',
+      countryLong: 'United States',
+      speedMbps: 85,
+      pingMs: 110,
+      protocol: 'TCP',
     },
   ];
   return {
@@ -50,6 +78,8 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     })),
     disconnect: vi.fn(async () => ({ status: 'disconnected' as const })),
     switchCountry: vi.fn(async () => ({ status: 'disconnected' as const })),
+    listQuickServers: vi.fn(async () => sampleServers),
+    getLogs: vi.fn(async () => ['INFO sing-box started', 'INFO tunnel established']),
     detectDiscord: vi.fn(async () => installs),
     restartDiscordNow: vi.fn(async () => {}),
     onStateChanged: vi.fn(async () => () => {}),
@@ -73,7 +103,21 @@ describe('Discord Tunnel App', () => {
       expect(screen.getByText(/186\.22\.54\.113/)).toBeInTheDocument();
       expect(screen.getByText(/38 ms/)).toBeInTheDocument();
     });
-    expect(api.connect).toHaveBeenCalledWith(false);
+    expect(api.connect).toHaveBeenCalledWith(false, undefined);
+  });
+
+  it('shows multiple running Discord channels together', async () => {
+    const api = makeMockApi({
+      detectDiscord: vi.fn(async () => [
+        { channel: 'Discord', exeName: 'Discord.exe', exePath: 'C:\\a', running: true },
+        { channel: 'Discord PTB', exeName: 'DiscordPTB.exe', exePath: 'C:\\b', running: true },
+      ]),
+    });
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByText(/Discord \+ Discord PTB \(rodando\)/i)).toBeInTheDocument();
+    });
   });
 
   it('opens WireGuard import modal with Proton Free guide when no .conf is loaded', async () => {
@@ -93,7 +137,7 @@ describe('Discord Tunnel App', () => {
     });
   });
 
-  it('displays actionable error message and retry server button when connection fails', async () => {
+  it('displays actionable error message and retry button when connection fails', async () => {
     const api = makeMockApi({
       connect: vi.fn(async () => {
         throw 'O servidor retornou um IP do Brasil (BR). Tente trocar de servidor.';
@@ -109,7 +153,7 @@ describe('Discord Tunnel App', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/retornou um IP do Brasil/i)).toBeInTheDocument();
-      expect(screen.getByRole('button', { name: /Trocar servidor/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /Trocar/i })).toBeInTheDocument();
     });
   });
 
@@ -129,8 +173,11 @@ describe('Discord Tunnel App', () => {
     });
     expect(api.connect).not.toHaveBeenCalled();
 
-    const confText = '[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820';
-    fireEvent.change(screen.getByPlaceholderText(/PrivateKey/i), { target: { value: confText } });
+    const confText =
+      '[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820';
+    fireEvent.change(screen.getByPlaceholderText(/PrivateKey/i), {
+      target: { value: confText },
+    });
     fireEvent.click(screen.getByRole('button', { name: /Salvar configuração/i }));
 
     await waitFor(() => {
@@ -176,7 +223,7 @@ describe('Discord Tunnel App', () => {
     });
   });
 
-  it('persists transport change to TUN and mode change to WireGuard without reverting', async () => {
+  it('persists transport change to TUN, mode change to WireGuard, and autostart toggle', async () => {
     const api = makeMockApi();
     render(<App api={api} />);
 
@@ -203,6 +250,51 @@ describe('Discord Tunnel App', () => {
         'aria-selected',
         'true',
       );
+    });
+
+    fireEvent.click(screen.getByLabelText(/Iniciar com o Windows/i));
+
+    await waitFor(() => {
+      expect(api.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ startWithWindows: true }),
+      );
+    });
+  });
+
+  it('opens server list modal and connects directly to chosen server', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Servidores/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Servidores/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText('ar-fast')).toBeInTheDocument();
+      expect(screen.getByText(/111 Mbps/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByText('ar-fast'));
+
+    await waitFor(() => {
+      expect(api.connect).toHaveBeenCalledWith(false, 'ar-fast');
+    });
+  });
+
+  it('opens diagnostic logs modal and displays sing-box output', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /Logs de diagnóstico/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /Logs de diagnóstico/i }));
+
+    await waitFor(() => {
+      expect(screen.getByText(/INFO tunnel established/)).toBeInTheDocument();
     });
   });
 });

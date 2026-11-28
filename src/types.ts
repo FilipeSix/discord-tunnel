@@ -8,6 +8,19 @@ export interface AppSettings {
   autoRestartDiscord: boolean;
   wireguardConfRaw: string | null;
   wireguardLabel: string | null;
+  autoReconnect: boolean;
+  startWithWindows: boolean;
+  autoConnectOnStart: boolean;
+}
+
+export interface QuickServerSummary {
+  hostname: string;
+  ip: string;
+  countryShort: string;
+  countryLong: string;
+  speedMbps: number;
+  pingMs: number;
+  protocol: string;
 }
 
 export type TunnelState =

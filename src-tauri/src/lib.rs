@@ -1,3 +1,4 @@
+pub mod autostart;
 pub mod discord;
 pub mod job_object;
 pub mod settings;
@@ -13,12 +14,16 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
+use autostart::{is_windows_autostart_enabled, set_windows_autostart};
 use discord::{detect_installations, restart_discord, DiscordInstallation};
-use settings::{load_settings, save_settings as persist_settings, AppSettings, TransportMode, TunnelMode};
-use tunnel::{find_singbox_binary, TunnelManager, TunnelState};
+use settings::{
+    load_settings, save_settings as persist_settings, AppSettings, TransportMode, TunnelMode,
+};
+use tunnel::{find_singbox_binary, QuickServerSummary, TunnelManager, TunnelState};
 use wireguard::parse_wireguard_conf;
 
 const STATE_EVENT: &str = "tunnel-state-changed";
+const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
 
 pub struct AppState {
     pub tunnel: TunnelManager,
@@ -55,6 +60,17 @@ pub fn pick_primary_discord(
         .or_else(|| installations.first())
 }
 
+pub fn pick_targets_for_restart(
+    installations: &[DiscordInstallation],
+) -> Vec<&DiscordInstallation> {
+    let running: Vec<&DiscordInstallation> = installations.iter().filter(|i| i.running).collect();
+    if !running.is_empty() {
+        running
+    } else {
+        installations.first().into_iter().collect()
+    }
+}
+
 pub fn should_restore_discord_on_disconnect(prev: &TunnelState, auto_restart: bool) -> bool {
     auto_restart
         && matches!(
@@ -64,6 +80,19 @@ pub fn should_restore_discord_on_disconnect(prev: &TunnelState, auto_restart: bo
                 ..
             }
         )
+}
+
+pub fn read_wireguard_file_bounded(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Não foi possível acessar o arquivo selecionado: {e}"))?;
+    if meta.len() > MAX_WIREGUARD_FILE_BYTES {
+        return Err(
+            "Arquivo muito grande para ser uma configuração WireGuard válida (máx. 256 KB)."
+                .to_string(),
+        );
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("Não foi possível ler o arquivo selecionado: {e}"))
 }
 
 fn resolve_binaries_dir(app: &AppHandle) -> PathBuf {
@@ -90,12 +119,25 @@ fn emit_state(app: &AppHandle, state: &TunnelState) {
     let _ = app.emit(STATE_EVENT, state.clone());
 }
 
-fn restart_primary_discord_if_found(socks_port: Option<u16>) -> Result<(), String> {
+fn restart_active_discords(socks_port: Option<u16>, error_if_missing: bool) -> Result<(), String> {
     let installs = detect_installations();
-    if let Some(primary) = pick_primary_discord(&installs) {
-        restart_discord(&primary.exe_path, socks_port)
+    let targets = pick_targets_for_restart(&installs);
+    if targets.is_empty() {
+        if error_if_missing {
+            return Err("Nenhuma instalação do Discord encontrada em %LocalAppData%.".to_string());
+        }
+        return Ok(());
+    }
+    let mut errors = Vec::new();
+    for target in targets {
+        if let Err(err) = restart_discord(&target.exe_path, socks_port) {
+            errors.push(format!("{}: {err}", target.channel));
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
     } else {
-        Err("Nenhuma instalação do Discord encontrada em %LocalAppData%.".to_string())
+        Err(errors.join(" | "))
     }
 }
 
@@ -115,6 +157,18 @@ fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
 
 #[tauri::command]
 fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
+    let prev_autostart = state
+        .settings
+        .lock()
+        .map(|s| s.start_with_windows)
+        .unwrap_or(false);
+
+    if settings.start_with_windows != prev_autostart {
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("Não foi possível localizar o executável do app: {e}"))?;
+        set_windows_autostart(settings.start_with_windows, &exe)?;
+    }
+
     persist_settings(&state.settings_path, &settings)
         .map_err(|e| format!("Falha ao salvar configurações: {e}"))?;
     let mut guard = state
@@ -147,18 +201,6 @@ fn import_wireguard_conf(
     Ok(updated)
 }
 
-const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
-
-pub fn read_wireguard_file_bounded(path: &std::path::Path) -> Result<String, String> {
-    let meta = std::fs::metadata(path)
-        .map_err(|e| format!("Não foi possível acessar o arquivo selecionado: {e}"))?;
-    if meta.len() > MAX_WIREGUARD_FILE_BYTES {
-        return Err("Arquivo muito grande para ser uma configuração WireGuard válida (máx. 256 KB).".to_string());
-    }
-    std::fs::read_to_string(path)
-        .map_err(|e| format!("Não foi possível ler o arquivo selecionado: {e}"))
-}
-
 #[tauri::command]
 fn import_wireguard_file(state: State<'_, AppState>, path: String) -> Result<AppSettings, String> {
     let file_path = PathBuf::from(&path);
@@ -175,6 +217,7 @@ async fn perform_connect(
     app: &AppHandle,
     state: &AppState,
     rotate_server: bool,
+    preferred_hostname: Option<String>,
 ) -> Result<TunnelState, String> {
     let settings = state
         .settings
@@ -190,6 +233,7 @@ async fn perform_connect(
             &state.binaries_dir,
             &state.runtime_dir,
             rotate_server,
+            preferred_hostname,
             move |st| emit_state(&app_clone, &st),
         )
         .await?;
@@ -197,16 +241,10 @@ async fn perform_connect(
     if settings.auto_restart_discord {
         if let TunnelState::Connected { proxy_port, .. } = &connected {
             let port = *proxy_port;
-            let restart_res = tokio::task::spawn_blocking(move || {
-                let installs = detect_installations();
-                if let Some(primary) = pick_primary_discord(&installs) {
-                    restart_discord(&primary.exe_path, port)
-                } else {
-                    Ok(())
-                }
-            })
-            .await
-            .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?;
+            let restart_res =
+                tokio::task::spawn_blocking(move || restart_active_discords(port, false))
+                    .await
+                    .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?;
 
             if let Err(err) = restart_res {
                 emit_state(app, &TunnelState::Error { message: err.clone() });
@@ -230,7 +268,7 @@ async fn perform_disconnect(app: &AppHandle, state: &AppState) -> TunnelState {
     emit_state(app, &next);
 
     if should_restore_discord_on_disconnect(&prev, auto_restart) {
-        let _ = tokio::task::spawn_blocking(|| restart_primary_discord_if_found(None)).await;
+        let _ = tokio::task::spawn_blocking(|| restart_active_discords(None, false)).await;
     }
 
     next
@@ -241,8 +279,9 @@ async fn connect(
     app: AppHandle,
     state: State<'_, AppState>,
     rotate_server: Option<bool>,
+    preferred_hostname: Option<String>,
 ) -> Result<TunnelState, String> {
-    perform_connect(&app, &state, rotate_server.unwrap_or(false)).await
+    perform_connect(&app, &state, rotate_server.unwrap_or(false), preferred_hostname).await
 }
 
 #[tauri::command]
@@ -269,10 +308,30 @@ async fn switch_country(
 
     let current = state.tunnel.state().await;
     if matches!(current, TunnelState::Connected { .. }) && updated.mode == TunnelMode::Quick {
-        perform_connect(&app, &state, true).await
+        perform_connect(&app, &state, true, None).await
     } else {
         Ok(current)
     }
+}
+
+#[tauri::command]
+async fn list_quick_servers(
+    state: State<'_, AppState>,
+    country: Option<String>,
+) -> Result<Vec<QuickServerSummary>, String> {
+    let target_country = country.unwrap_or_else(|| {
+        state
+            .settings
+            .lock()
+            .map(|s| s.country.clone())
+            .unwrap_or_else(|_| "AUTO".to_string())
+    });
+    state.tunnel.list_quick_servers(&target_country).await
+}
+
+#[tauri::command]
+async fn get_logs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.tunnel.recent_logs(120).await)
 }
 
 #[tauri::command]
@@ -287,7 +346,7 @@ async fn restart_discord_now(state: State<'_, AppState>) -> Result<(), String> {
         TunnelState::Connected { proxy_port, .. } => proxy_port,
         _ => None,
     };
-    tokio::task::spawn_blocking(move || restart_primary_discord_if_found(proxy_port))
+    tokio::task::spawn_blocking(move || restart_active_discords(proxy_port, true))
         .await
         .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?
 }
@@ -302,9 +361,14 @@ fn show_main_window(app: &AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let start_minimized = std::env::args().any(|a| a == "--minimized");
+
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_main_window(app);
+        }))
         .plugin(tauri_plugin_dialog::init())
-        .setup(|app| {
+        .setup(move |app| {
             let app_data = app
                 .path()
                 .app_data_dir()
@@ -312,7 +376,11 @@ pub fn run() {
             let settings_path = app_data.join("settings.json");
             let runtime_dir = app_data.join("runtime");
             let binaries_dir = resolve_binaries_dir(app.handle());
-            let initial_settings = load_settings(&settings_path);
+            let mut initial_settings = load_settings(&settings_path);
+            initial_settings.start_with_windows = is_windows_autostart_enabled();
+
+            let should_auto_connect = initial_settings.auto_connect_on_start
+                && initial_settings.transport == TransportMode::Proxy;
 
             app.manage(AppState {
                 tunnel: TunnelManager::new(),
@@ -322,7 +390,23 @@ pub fn run() {
                 binaries_dir,
             });
 
-            let open_item = MenuItem::with_id(app, "open", "Abrir Discord Tunnel", true, None::<&str>)?;
+            if start_minimized {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
+
+            if should_auto_connect {
+                let app_handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    let state = app_handle.state::<AppState>();
+                    let _ = perform_connect(&app_handle, &state, false, None).await;
+                });
+            }
+
+            let open_item =
+                MenuItem::with_id(app, "open", "Abrir Discord Tunnel", true, None::<&str>)?;
             let toggle_item =
                 MenuItem::with_id(app, "toggle", "Conectar / Desconectar", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Sair", true, None::<&str>)?;
@@ -342,7 +426,7 @@ pub fn run() {
                             if matches!(cur, TunnelState::Connected { .. }) {
                                 perform_disconnect(&app_handle, &state).await;
                             } else if !matches!(cur, TunnelState::Connecting { .. }) {
-                                let _ = perform_connect(&app_handle, &state, false).await;
+                                let _ = perform_connect(&app_handle, &state, false, None).await;
                             }
                         });
                     }
@@ -356,7 +440,7 @@ pub fn run() {
                             .unwrap_or(true);
                         state.tunnel.disconnect_blocking();
                         if should_restore_discord_on_disconnect(&prev, auto_restart) {
-                            let _ = restart_primary_discord_if_found(None);
+                            let _ = restart_active_discords(None, false);
                         }
                         app.exit(0);
                     }
@@ -395,6 +479,8 @@ pub fn run() {
             connect,
             disconnect,
             switch_country,
+            list_quick_servers,
+            get_logs,
             detect_discord,
             restart_discord_now,
         ])
@@ -447,6 +533,42 @@ mod tests {
             "Discord PTB"
         );
         assert!(pick_primary_discord(&[]).is_none());
+    }
+
+    #[test]
+    fn picks_all_running_discord_installations_for_restart() {
+        let installs = vec![
+            DiscordInstallation {
+                channel: "Discord".to_string(),
+                exe_name: "Discord.exe".to_string(),
+                exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
+                running: true,
+            },
+            DiscordInstallation {
+                channel: "Discord PTB".to_string(),
+                exe_name: "DiscordPTB.exe".to_string(),
+                exe_path: PathBuf::from("C:\\DiscordPTB\\DiscordPTB.exe"),
+                running: true,
+            },
+            DiscordInstallation {
+                channel: "Discord Canary".to_string(),
+                exe_name: "DiscordCanary.exe".to_string(),
+                exe_path: PathBuf::from("C:\\DiscordCanary\\DiscordCanary.exe"),
+                running: false,
+            },
+        ];
+        let targets = pick_targets_for_restart(&installs);
+        let names: Vec<&str> = targets.iter().map(|i| i.channel.as_str()).collect();
+        assert_eq!(names, vec!["Discord", "Discord PTB"]);
+
+        let stopped = vec![DiscordInstallation {
+            channel: "Discord".to_string(),
+            exe_name: "Discord.exe".to_string(),
+            exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
+            running: false,
+        }];
+        assert_eq!(pick_targets_for_restart(&stopped).len(), 1);
+        assert!(pick_targets_for_restart(&[]).is_empty());
     }
 
     #[test]

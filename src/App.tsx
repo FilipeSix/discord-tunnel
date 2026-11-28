@@ -1,12 +1,15 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileKey2, Power, RefreshCw } from 'lucide-react';
+import { FileKey2, List, Power, RefreshCw, Terminal } from 'lucide-react';
 import { tauriApi, type TunnelApi } from './api';
+import { LogsModal } from './components/LogsModal';
 import { ModeTabs } from './components/ModeTabs';
+import { ServerListModal } from './components/ServerListModal';
 import { StatusPanel } from './components/StatusPanel';
 import { WireGuardModal } from './components/WireGuardModal';
 import type {
   AppSettings,
   DiscordInstallation,
+  QuickServerSummary,
   TransportMode,
   TunnelMode,
   TunnelState,
@@ -20,6 +23,9 @@ const DEFAULT_SETTINGS: AppSettings = {
   autoRestartDiscord: true,
   wireguardConfRaw: null,
   wireguardLabel: null,
+  autoReconnect: true,
+  startWithWindows: false,
+  autoConnectOnStart: false,
 };
 
 interface AppProps {
@@ -31,8 +37,14 @@ export default function App({ api = tauriApi }: AppProps) {
   const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const [tunnelState, setTunnelState] = useState<TunnelState>({ status: 'disconnected' });
   const [installations, setInstallations] = useState<DiscordInstallation[]>([]);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [modalError, setModalError] = useState<string | null>(null);
+  const [wgModalOpen, setWgModalOpen] = useState(false);
+  const [wgModalError, setWgModalError] = useState<string | null>(null);
+  const [serversModalOpen, setServersModalOpen] = useState(false);
+  const [serversLoading, setServersLoading] = useState(false);
+  const [serversError, setServersError] = useState<string | null>(null);
+  const [servers, setServers] = useState<QuickServerSummary[]>([]);
+  const [logsModalOpen, setLogsModalOpen] = useState(false);
+  const [logs, setLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
 
   function applySettings(next: AppSettings) {
@@ -83,21 +95,23 @@ export default function App({ api = tauriApi }: AppProps) {
     }
   }
 
-  async function handleConnect(rotateServer = false) {
-    if (settings.mode === 'wireGuard' && !settings.wireguardConfRaw) {
-      setModalError(null);
-      setModalOpen(true);
+  async function handleConnect(rotateServer = false, preferredHostname?: string) {
+    if (settingsRef.current.mode === 'wireGuard' && !settingsRef.current.wireguardConfRaw) {
+      setWgModalError(null);
+      setWgModalOpen(true);
       return;
     }
     setBusy(true);
     setTunnelState({
       status: 'connecting',
-      step: rotateServer
-        ? 'Trocando para outro servidor fora do Brasil...'
-        : 'Iniciando túnel seguro...',
+      step: preferredHostname
+        ? `Conectando em ${preferredHostname}...`
+        : rotateServer
+          ? 'Trocando para outro servidor fora do Brasil...'
+          : 'Iniciando túnel seguro...',
     });
     try {
-      const result = await api.connect(rotateServer);
+      const result = await api.connect(rotateServer, preferredHostname);
       setTunnelState(result);
       const detected = await api.detectDiscord();
       setInstallations(detected);
@@ -155,29 +169,69 @@ export default function App({ api = tauriApi }: AppProps) {
     await updateSettings({ transport });
   }
 
+  async function handleOpenServers() {
+    setServersModalOpen(true);
+    await refreshServers();
+  }
+
+  async function refreshServers() {
+    setServersLoading(true);
+    setServersError(null);
+    try {
+      const list = await api.listQuickServers(settingsRef.current.country);
+      setServers(list);
+    } catch (err) {
+      setServersError(String(err));
+    } finally {
+      setServersLoading(false);
+    }
+  }
+
+  async function handleSelectServer(hostname: string) {
+    setServersModalOpen(false);
+    if (settingsRef.current.mode !== 'quick') {
+      await updateSettings({ mode: 'quick' });
+    }
+    await handleConnect(false, hostname);
+  }
+
+  async function handleOpenLogs() {
+    setLogsModalOpen(true);
+    await refreshLogs();
+  }
+
+  async function refreshLogs() {
+    try {
+      const lines = await api.getLogs();
+      setLogs(lines);
+    } catch {
+      setLogs([]);
+    }
+  }
+
   async function handlePickWireguardFile() {
-    setModalError(null);
+    setWgModalError(null);
     try {
       const path = await api.pickWireguardFile();
       if (!path) return;
       const saved = await api.importWireguardFile(path);
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
-      setModalOpen(false);
+      setWgModalOpen(false);
     } catch (err) {
-      setModalError(String(err));
+      setWgModalError(String(err));
     }
   }
 
   async function handleImportWireguardText(raw: string, label: string) {
-    setModalError(null);
+    setWgModalError(null);
     try {
       const saved = await api.importWireguardConf(raw, label);
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
-      setModalOpen(false);
+      setWgModalOpen(false);
     } catch (err) {
-      setModalError(String(err));
+      setWgModalError(String(err));
     }
   }
 
@@ -202,9 +256,20 @@ export default function App({ api = tauriApi }: AppProps) {
           <h1>Discord Tunnel</h1>
           <p className="subtitle">Split tunneling gratuito para transmissão de tela</p>
         </div>
-        <span className={`route-pill ${isConnected ? 'route-pill-on' : ''}`}>
-          {routeBadge}
-        </span>
+        <div className="header-right">
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Logs de diagnóstico"
+            title="Logs do sing-box"
+            onClick={() => void handleOpenLogs()}
+          >
+            <Terminal size={16} />
+          </button>
+          <span className={`route-pill ${isConnected ? 'route-pill-on' : ''}`}>
+            {routeBadge}
+          </span>
+        </div>
       </header>
 
       <ModeTabs
@@ -220,7 +285,7 @@ export default function App({ api = tauriApi }: AppProps) {
           disabled={isConnecting}
           onClick={() => (isConnected ? handleDisconnect() : handleConnect(false))}
         >
-          <Power size={28} />
+          <Power size={26} />
           <span>
             {isConnecting ? 'CONECTANDO...' : isConnected ? 'DESCONECTAR' : 'CONECTAR'}
           </span>
@@ -239,14 +304,21 @@ export default function App({ api = tauriApi }: AppProps) {
         installations={installations}
         busy={isConnecting}
         onCountryChange={handleCountryChange}
-        onAutoRestartChange={(autoRestartDiscord) =>
-          void updateSettings({ autoRestartDiscord })
-        }
+        onSettingToggle={(key, value) => void updateSettings({ [key]: value })}
         onTransportChange={handleTransportChange}
         onRestartDiscord={() => void handleRestartDiscord()}
       />
 
-      <footer className="footer-actions">
+      <footer className="footer-actions footer-3">
+        <button
+          type="button"
+          className="btn-secondary"
+          disabled={isConnecting || settings.mode !== 'quick'}
+          onClick={() => void handleOpenServers()}
+        >
+          <List size={14} />
+          <span>Servidores</span>
+        </button>
         <button
           type="button"
           className="btn-secondary"
@@ -254,15 +326,15 @@ export default function App({ api = tauriApi }: AppProps) {
           onClick={() => void handleConnect(true)}
         >
           <RefreshCw size={14} />
-          <span>Trocar servidor</span>
+          <span>Trocar</span>
         </button>
         <button
           type="button"
           className="btn-secondary"
           disabled={isConnecting || isConnected}
           onClick={() => {
-            setModalError(null);
-            setModalOpen(true);
+            setWgModalError(null);
+            setWgModalOpen(true);
           }}
         >
           <FileKey2 size={14} />
@@ -271,11 +343,28 @@ export default function App({ api = tauriApi }: AppProps) {
       </footer>
 
       <WireGuardModal
-        open={modalOpen}
-        error={modalError}
-        onClose={() => setModalOpen(false)}
+        open={wgModalOpen}
+        error={wgModalError}
+        onClose={() => setWgModalOpen(false)}
         onPickFile={handlePickWireguardFile}
         onImportText={handleImportWireguardText}
+      />
+
+      <ServerListModal
+        open={serversModalOpen}
+        loading={serversLoading}
+        error={serversError}
+        servers={servers}
+        onClose={() => setServersModalOpen(false)}
+        onRefresh={() => void refreshServers()}
+        onSelect={(hostname) => void handleSelectServer(hostname)}
+      />
+
+      <LogsModal
+        open={logsModalOpen}
+        logs={logs}
+        onClose={() => setLogsModalOpen(false)}
+        onRefresh={() => void refreshLogs()}
       />
     </main>
   );

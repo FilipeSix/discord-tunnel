@@ -13,7 +13,10 @@ interface StatusPanelProps {
   installations: DiscordInstallation[];
   busy: boolean;
   onCountryChange: (country: string) => void;
-  onAutoRestartChange: (enabled: boolean) => void;
+  onSettingToggle: (
+    key: 'autoRestartDiscord' | 'autoReconnect' | 'startWithWindows' | 'autoConnectOnStart',
+    value: boolean,
+  ) => void;
   onTransportChange: (transport: TransportMode) => void;
   onRestartDiscord: () => void;
 }
@@ -24,14 +27,18 @@ export function StatusPanel({
   installations,
   busy,
   onCountryChange,
-  onAutoRestartChange,
+  onSettingToggle,
   onTransportChange,
   onRestartDiscord,
 }: StatusPanelProps) {
-  const primary = installations.find((i) => i.running) ?? installations[0];
-  const discordLabel = primary
-    ? `${primary.channel} (${primary.running ? 'rodando' : 'instalado'})`
-    : 'Não encontrado';
+  const runningInstalls = installations.filter((i) => i.running);
+  const hasAny = installations.length > 0;
+  const discordLabel =
+    runningInstalls.length > 0
+      ? `${runningInstalls.map((i) => i.channel).join(' + ')} (rodando)`
+      : hasAny
+        ? `${installations[0].channel} (instalado)`
+        : 'Não encontrado';
 
   return (
     <section className="panel">
@@ -47,9 +54,7 @@ export function StatusPanel({
         </span>
       </div>
 
-      {state.status === 'connecting' && (
-        <p className="hint-line">{state.step}</p>
-      )}
+      {state.status === 'connecting' && <p className="hint-line">{state.step}</p>}
 
       {state.status === 'connected' && (
         <div className="metrics">
@@ -58,7 +63,7 @@ export function StatusPanel({
             <strong className="metric-val">{state.exitIp}</strong>
           </div>
           <div>
-            <span className="metric-key">Latência</span>
+            <span className="metric-key">Ping</span>
             <strong className="metric-val">{state.latencyMs} ms</strong>
           </div>
           <div>
@@ -75,14 +80,14 @@ export function StatusPanel({
           <Monitor size={14} /> Discord
         </span>
         <div className="discord-status">
-          <span className={primary?.running ? 'text-ok' : 'text-muted'}>
+          <span className={runningInstalls.length > 0 ? 'text-ok' : 'text-muted'}>
             {discordLabel}
           </span>
-          {primary && (
+          {hasAny && (
             <button
               type="button"
               className="icon-btn"
-              title="Reiniciar Discord agora"
+              title="Reiniciar Discord(s) agora"
               disabled={busy}
               onClick={onRestartDiscord}
             >
@@ -136,14 +141,45 @@ export function StatusPanel({
         </select>
       </div>
 
-      <label className="checkbox-row">
-        <input
-          type="checkbox"
-          checked={settings.autoRestartDiscord}
-          onChange={(e) => onAutoRestartChange(e.target.checked)}
-        />
-        <span>Reiniciar Discord automaticamente ao conectar/desconectar</span>
-      </label>
+      <div className="checkbox-group">
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.autoRestartDiscord}
+            onChange={(e) => onSettingToggle('autoRestartDiscord', e.target.checked)}
+          />
+          <span>Reiniciar Discord(s) automaticamente ao conectar</span>
+        </label>
+
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.autoReconnect}
+            onChange={(e) => onSettingToggle('autoReconnect', e.target.checked)}
+          />
+          <span>Reconectar automaticamente se o servidor cair</span>
+        </label>
+
+        <label className="checkbox-row">
+          <input
+            type="checkbox"
+            checked={settings.startWithWindows}
+            onChange={(e) => onSettingToggle('startWithWindows', e.target.checked)}
+          />
+          <span>Iniciar com o Windows (minimizado na bandeja)</span>
+        </label>
+
+        {settings.startWithWindows && (
+          <label className="checkbox-row checkbox-indent">
+            <input
+              type="checkbox"
+              checked={settings.autoConnectOnStart}
+              onChange={(e) => onSettingToggle('autoConnectOnStart', e.target.checked)}
+            />
+            <span>Conectar túnel automaticamente ao iniciar (Proxy Leve)</span>
+          </label>
+        )}
+      </div>
     </section>
   );
 }
