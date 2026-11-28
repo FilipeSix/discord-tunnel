@@ -6,12 +6,14 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-use windows_sys::Win32::Foundation::CloseHandle;
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
 use crate::job_object::KillOnCloseJob;
@@ -55,15 +57,29 @@ pub struct IpCheckResult {
     pub country: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExitIpError {
+    BrazilIp(String),
+    InvalidResponse(String),
+}
+
+impl ExitIpError {
+    pub fn into_message(self) -> String {
+        match self {
+            ExitIpError::BrazilIp(m) | ExitIpError::InvalidResponse(m) => m,
+        }
+    }
+}
+
 #[derive(Deserialize)]
 struct RawIpResponse {
     ip: Option<String>,
     country: Option<String>,
 }
 
-pub fn parse_and_validate_exit_ip(json_body: &str) -> Result<IpCheckResult, String> {
+pub fn classify_exit_ip_response(json_body: &str) -> Result<IpCheckResult, ExitIpError> {
     let parsed: RawIpResponse = serde_json::from_str(json_body)
-        .map_err(|_| "Resposta inválida ao verificar o IP de saída.".to_string())?;
+        .map_err(|_| ExitIpError::InvalidResponse("Resposta inválida ao verificar o IP de saída.".to_string()))?;
     let ip = parsed.ip.unwrap_or_default().trim().to_string();
     let country = parsed
         .country
@@ -72,16 +88,22 @@ pub fn parse_and_validate_exit_ip(json_body: &str) -> Result<IpCheckResult, Stri
         .to_ascii_uppercase();
 
     if ip.is_empty() || country.is_empty() {
-        return Err("Não foi possível identificar o IP ou país de saída do túnel.".to_string());
+        return Err(ExitIpError::InvalidResponse(
+            "Não foi possível identificar o IP ou país de saída do túnel.".to_string(),
+        ));
     }
     if country == "BR" {
-        return Err(
+        return Err(ExitIpError::BrazilIp(
             "O servidor retornou um IP do Brasil (BR). Tente trocar de servidor ou país."
                 .to_string(),
-        );
+        ));
     }
 
     Ok(IpCheckResult { ip, country })
+}
+
+pub fn parse_and_validate_exit_ip(json_body: &str) -> Result<IpCheckResult, String> {
+    classify_exit_ip_response(json_body).map_err(ExitIpError::into_message)
 }
 
 pub fn pick_free_loopback_port() -> io::Result<u16> {
@@ -109,25 +131,116 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
+fn ps_single_quoted(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    format!("'{}'", raw.replace('\'', "''"))
+}
+
+pub fn build_tun_runner_script(
+    gui_pid: u32,
+    stop_flag: &Path,
+    singbox: &Path,
+    cfg_path: &Path,
+    workdir: &Path,
+) -> String {
+    format!(
+        r#"$ErrorActionPreference = 'Stop'
+$GuiPid = {gui_pid}
+$StopFlag = {stop}
+$Singbox = {singbox}
+$Cfg = {cfg}
+$WorkDir = {workdir}
+$QuotedCfg = '"' + $Cfg.Replace('"', '\"') + '"'
+$Proc = Start-Process -FilePath $Singbox -ArgumentList @('run', '-c', $QuotedCfg) -WorkingDirectory $WorkDir -PassThru -WindowStyle Hidden
+try {{
+    while (-not $Proc.HasExited) {{
+        if (Test-Path -LiteralPath $StopFlag) {{ break }}
+        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
+        Start-Sleep -Milliseconds 300
+    }}
+}} finally {{
+    if ($Proc -and -not $Proc.HasExited) {{
+        Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
+    }}
+    Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
+}}
+"#,
+        stop = ps_single_quoted(stop_flag),
+        singbox = ps_single_quoted(singbox),
+        cfg = ps_single_quoted(cfg_path),
+        workdir = ps_single_quoted(workdir),
+    )
+}
+
+struct OwnedWinHandle(HANDLE);
+
+unsafe impl Send for OwnedWinHandle {}
+unsafe impl Sync for OwnedWinHandle {}
+
+impl OwnedWinHandle {
+    fn is_signaled(&self) -> bool {
+        if self.0.is_null() {
+            return true;
+        }
+        unsafe { WaitForSingleObject(self.0, 0) == WAIT_OBJECT_0 }
+    }
+
+    fn wait_ms(&self, ms: u32) {
+        if !self.0.is_null() {
+            unsafe {
+                WaitForSingleObject(self.0, ms);
+            }
+        }
+    }
+}
+
+impl Drop for OwnedWinHandle {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe { CloseHandle(self.0) };
+            self.0 = std::ptr::null_mut();
+        }
+    }
+}
+
 enum ActiveProcess {
     Direct {
         child: Child,
         _job: KillOnCloseJob,
+        session_files: Vec<PathBuf>,
     },
     ElevatedTun {
         stop_flag: PathBuf,
+        process_handle: OwnedWinHandle,
+        session_files: Vec<PathBuf>,
     },
 }
 
 impl ActiveProcess {
     fn terminate(&mut self) {
         match self {
-            ActiveProcess::Direct { child, .. } => {
+            ActiveProcess::Direct {
+                child,
+                session_files,
+                ..
+            } => {
                 let _ = child.kill();
                 let _ = child.wait();
+                for f in session_files.drain(..) {
+                    let _ = std::fs::remove_file(f);
+                }
             }
-            ActiveProcess::ElevatedTun { stop_flag } => {
-                let _ = std::fs::write(stop_flag, b"stop");
+            ActiveProcess::ElevatedTun {
+                stop_flag,
+                process_handle,
+                session_files,
+            } => {
+                let _ = std::fs::write(&*stop_flag, b"stop");
+                process_handle.wait_ms(4000);
+                let _ = std::fs::remove_file(&*stop_flag);
+                for f in session_files.drain(..) {
+                    let _ = std::fs::remove_file(f);
+                }
             }
         }
     }
@@ -135,7 +248,7 @@ impl ActiveProcess {
     fn has_exited(&mut self) -> bool {
         match self {
             ActiveProcess::Direct { child, .. } => child.try_wait().ok().flatten().is_some(),
-            ActiveProcess::ElevatedTun { .. } => false,
+            ActiveProcess::ElevatedTun { process_handle, .. } => process_handle.is_signaled(),
         }
     }
 }
@@ -150,6 +263,8 @@ struct TunnelInner {
 #[derive(Clone)]
 pub struct TunnelManager {
     inner: Arc<Mutex<TunnelInner>>,
+    op_lock: Arc<Mutex<()>>,
+    generation: Arc<AtomicU64>,
 }
 
 impl Default for TunnelManager {
@@ -167,6 +282,8 @@ impl TunnelManager {
                 cached_vpngate: None,
                 tried_hosts: Vec::new(),
             })),
+            op_lock: Arc::new(Mutex::new(())),
+            generation: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -175,15 +292,21 @@ impl TunnelManager {
     }
 
     pub async fn disconnect(&self) -> TunnelState {
-        let mut guard = self.inner.lock().await;
-        if let Some(mut active) = guard.active.take() {
-            active.terminate();
+        self.generation.fetch_add(1, Ordering::SeqCst);
+        let _op = self.op_lock.lock().await;
+        let active = {
+            let mut guard = self.inner.lock().await;
+            guard.state = TunnelState::Disconnected;
+            guard.active.take()
+        };
+        if let Some(mut proc) = active {
+            let _ = tokio::task::spawn_blocking(move || proc.terminate()).await;
         }
-        guard.state = TunnelState::Disconnected;
         TunnelState::Disconnected
     }
 
     pub fn disconnect_blocking(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
         let mut guard = self.inner.blocking_lock();
         if let Some(mut active) = guard.active.take() {
             active.terminate();
@@ -191,10 +314,7 @@ impl TunnelManager {
         guard.state = TunnelState::Disconnected;
     }
 
-    async fn set_state<F>(&self, state: TunnelState, on_state: &F)
-    where
-        F: Fn(TunnelState),
-    {
+    async fn set_state(&self, state: TunnelState, on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>) {
         self.inner.lock().await.state = state.clone();
         on_state(state);
     }
@@ -247,7 +367,82 @@ impl TunnelManager {
     where
         F: Fn(TunnelState) + Send + Sync + 'static,
     {
-        self.disconnect().await;
+        let on_state: Arc<dyn Fn(TunnelState) + Send + Sync> = Arc::new(on_state);
+        let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        let _op = self.op_lock.lock().await;
+
+        // Clean up any previous process before starting a new session
+        let prev = self.inner.lock().await.active.take();
+        if let Some(mut proc) = prev {
+            let _ = tokio::task::spawn_blocking(move || proc.terminate()).await;
+        }
+
+        let result = self
+            .connect_locked(settings, binaries_dir, runtime_dir, rotate_server, gen, &on_state)
+            .await;
+
+        match result {
+            Ok(connected) => {
+                self.spawn_exit_watcher(gen, Arc::clone(&on_state));
+                Ok(connected)
+            }
+            Err(err) => {
+                if self.generation.load(Ordering::SeqCst) == gen {
+                    self.set_state(TunnelState::Error { message: err.clone() }, &on_state)
+                        .await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn spawn_exit_watcher(
+        &self,
+        gen: u64,
+        on_state: Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) {
+        let inner = Arc::clone(&self.inner);
+        let generation = Arc::clone(&self.generation);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                if generation.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                let mut guard = inner.lock().await;
+                if generation.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                let crashed = guard
+                    .active
+                    .as_mut()
+                    .map(|p| p.has_exited())
+                    .unwrap_or(false);
+                if crashed {
+                    if let Some(mut proc) = guard.active.take() {
+                        proc.terminate();
+                    }
+                    let err_state = TunnelState::Error {
+                        message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar servidor ou reconecte.".to_string(),
+                    };
+                    guard.state = err_state.clone();
+                    drop(guard);
+                    on_state(err_state);
+                    break;
+                }
+            }
+        });
+    }
+
+    async fn connect_locked(
+        &self,
+        settings: &AppSettings,
+        binaries_dir: &Path,
+        runtime_dir: &Path,
+        rotate_server: bool,
+        gen: u64,
+        on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) -> Result<TunnelState, String> {
         std::fs::create_dir_all(runtime_dir)
             .map_err(|e| format!("Não foi possível criar pasta temporária: {e}"))?;
 
@@ -255,28 +450,35 @@ impl TunnelManager {
 
         match settings.mode {
             TunnelMode::Quick => {
-                self.connect_quick(settings, &singbox, binaries_dir, runtime_dir, rotate_server, &on_state)
-                    .await
+                self.connect_quick(
+                    settings,
+                    &singbox,
+                    binaries_dir,
+                    runtime_dir,
+                    rotate_server,
+                    gen,
+                    on_state,
+                )
+                .await
             }
             TunnelMode::WireGuard => {
-                self.connect_wireguard(settings, &singbox, binaries_dir, runtime_dir, &on_state)
+                self.connect_wireguard(settings, &singbox, binaries_dir, runtime_dir, gen, on_state)
                     .await
             }
         }
     }
 
-    async fn connect_quick<F>(
+    #[allow(clippy::too_many_arguments)]
+    async fn connect_quick(
         &self,
         settings: &AppSettings,
         singbox: &Path,
         binaries_dir: &Path,
         runtime_dir: &Path,
         rotate_server: bool,
-        on_state: &F,
-    ) -> Result<TunnelState, String>
-    where
-        F: Fn(TunnelState),
-    {
+        gen: u64,
+        on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) -> Result<TunnelState, String> {
         self.set_state(
             TunnelState::Connecting {
                 step: "Buscando servidores gratuitos fora do Brasil...".to_string(),
@@ -285,7 +487,7 @@ impl TunnelManager {
         )
         .await;
 
-        let all_servers = self.get_vpngate_servers().await.map_err(|e| e)?;
+        let all_servers = self.get_vpngate_servers().await?;
         let ranked = rank_servers(&all_servers, &settings.country);
 
         let skipped: Vec<String> = {
@@ -307,10 +509,18 @@ impl TunnelManager {
             candidates = ranked;
         }
 
-        let max_attempts = candidates.len().min(3);
+        // In elevated TUN mode, try 1 server per click to avoid repeated UAC prompts
+        let attempt_cap = match settings.transport {
+            TransportMode::Proxy => 3,
+            TransportMode::Tun => 1,
+        };
+        let max_attempts = candidates.len().min(attempt_cap);
         let mut last_err = "Nenhum servidor gratuito respondeu.".to_string();
 
         for (idx, server) in candidates.into_iter().take(max_attempts).enumerate() {
+            if self.generation.load(Ordering::SeqCst) != gen {
+                return Err("Conexão cancelada.".to_string());
+            }
             self.inner.lock().await.tried_hosts.push(server.hostname.clone());
 
             self.set_state(
@@ -357,6 +567,8 @@ impl TunnelManager {
                     settings.mode,
                     settings.transport,
                     &server.hostname,
+                    gen,
+                    idx,
                 )
                 .await
             {
@@ -370,28 +582,21 @@ impl TunnelManager {
             }
         }
 
-        let err_state = TunnelState::Error {
-            message: last_err.clone(),
-        };
-        self.set_state(err_state, on_state).await;
         Err(last_err)
     }
 
-    async fn connect_wireguard<F>(
+    async fn connect_wireguard(
         &self,
         settings: &AppSettings,
         singbox: &Path,
         binaries_dir: &Path,
         runtime_dir: &Path,
-        on_state: &F,
-    ) -> Result<TunnelState, String>
-    where
-        F: Fn(TunnelState),
-    {
-        let raw = settings
-            .wireguard_conf_raw
-            .as_deref()
-            .ok_or_else(|| "Importe primeiro um arquivo .conf WireGuard (ex.: Proton VPN Free).".to_string())?;
+        gen: u64,
+        on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
+    ) -> Result<TunnelState, String> {
+        let raw = settings.wireguard_conf_raw.as_deref().ok_or_else(|| {
+            "Importe primeiro um arquivo .conf WireGuard (ex.: Proton VPN Free).".to_string()
+        })?;
 
         let wg = parse_wireguard_conf(raw).map_err(|e| e.to_string())?;
         let label = settings
@@ -425,7 +630,7 @@ impl TunnelManager {
             }
         };
 
-        match self
+        let connected = self
             .launch_and_verify(
                 singbox,
                 binaries_dir,
@@ -435,21 +640,13 @@ impl TunnelManager {
                 settings.mode,
                 settings.transport,
                 &label,
+                gen,
+                0,
             )
-            .await
-        {
-            Ok(connected) => {
-                self.set_state(connected.clone(), on_state).await;
-                Ok(connected)
-            }
-            Err(err) => {
-                let err_state = TunnelState::Error {
-                    message: err.clone(),
-                };
-                self.set_state(err_state, on_state).await;
-                Err(err)
-            }
-        }
+            .await?;
+
+        self.set_state(connected.clone(), on_state).await;
+        Ok(connected)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -463,12 +660,15 @@ impl TunnelManager {
         mode: TunnelMode,
         transport: TransportMode,
         server_name: &str,
+        gen: u64,
+        attempt: usize,
     ) -> Result<TunnelState, String> {
-        let cfg_path = runtime_dir.join("config.json");
+        let session_id = format!("{gen}-{attempt}");
+        let cfg_path = runtime_dir.join(format!("config-{session_id}.json"));
         let cfg_text = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Falha ao serializar config sing-box: {e}"))?;
         std::fs::write(&cfg_path, cfg_text)
-            .map_err(|e| format!("Falha ao salvar config.json: {e}"))?;
+            .map_err(|e| format!("Falha ao salvar configuração temporária: {e}"))?;
 
         let check = Command::new(singbox)
             .args(["check", "-c"])
@@ -477,18 +677,27 @@ impl TunnelManager {
             .output()
             .map_err(|e| format!("Falha ao validar config no sing-box: {e}"))?;
         if !check.status.success() {
+            let _ = std::fs::remove_file(&cfg_path);
             let stderr = String::from_utf8_lossy(&check.stderr);
-            return Err(format!("Configuração rejeitada pelo sing-box: {}", stderr.trim()));
+            return Err(format!(
+                "Configuração rejeitada pelo sing-box: {}",
+                stderr.trim()
+            ));
         }
 
         let mut active = match transport {
             TransportMode::Proxy => spawn_direct_singbox(singbox, binaries_dir, &cfg_path)?,
-            TransportMode::Tun => spawn_elevated_tun_singbox(singbox, binaries_dir, runtime_dir, &cfg_path)?,
+            TransportMode::Tun => {
+                spawn_elevated_tun_singbox(singbox, binaries_dir, runtime_dir, &cfg_path, &session_id)?
+            }
         };
 
-        // Wait for local loopback port to accept connections
         let mut ready = false;
         for _ in 0..25 {
+            if self.generation.load(Ordering::SeqCst) != gen {
+                active.terminate();
+                return Err("Conexão cancelada.".to_string());
+            }
             if active.has_exited() {
                 active.terminate();
                 return Err("O túnel encerrou antes de concluir a conexão.".to_string());
@@ -504,11 +713,19 @@ impl TunnelManager {
             return Err("Tempo esgotado aguardando o túnel iniciar.".to_string());
         }
 
-        // Give OpenVPN/WireGuard handshake a brief moment before probing
         tokio::time::sleep(Duration::from_millis(1200)).await;
+
+        if self.generation.load(Ordering::SeqCst) != gen {
+            active.terminate();
+            return Err("Conexão cancelada.".to_string());
+        }
 
         match verify_exit_ip_via_socks5(probe_port).await {
             Ok((ip_res, latency_ms)) => {
+                if self.generation.load(Ordering::SeqCst) != gen {
+                    active.terminate();
+                    return Err("Conexão cancelada.".to_string());
+                }
                 let proxy_port = match transport {
                     TransportMode::Proxy => Some(probe_port),
                     TransportMode::Tun => None,
@@ -523,7 +740,9 @@ impl TunnelManager {
                     proxy_port,
                 };
                 let mut guard = self.inner.lock().await;
-                guard.active = Some(active);
+                if let Some(mut stale) = guard.active.replace(active) {
+                    stale.terminate();
+                }
                 Ok(state)
             }
             Err(err) => {
@@ -539,9 +758,8 @@ fn spawn_direct_singbox(
     binaries_dir: &Path,
     cfg_path: &Path,
 ) -> Result<ActiveProcess, String> {
-    let job = KillOnCloseJob::new()
-        .map_err(|e| format!("Falha ao criar Win32 Job Object: {e}"))?;
-    let child = Command::new(singbox)
+    let job = KillOnCloseJob::new().map_err(|e| format!("Falha ao criar Win32 Job Object: {e}"))?;
+    let mut child = Command::new(singbox)
         .args(["run", "-c"])
         .arg(cfg_path)
         .current_dir(binaries_dir)
@@ -552,9 +770,15 @@ fn spawn_direct_singbox(
         .spawn()
         .map_err(|e| format!("Falha ao iniciar sing-box: {e}"))?;
     if let Err(e) = job.assign(&child) {
+        let _ = child.kill();
+        let _ = child.wait();
         return Err(format!("Falha ao vincular sing-box ao Job Object: {e}"));
     }
-    Ok(ActiveProcess::Direct { child, _job: job })
+    Ok(ActiveProcess::Direct {
+        child,
+        _job: job,
+        session_files: vec![cfg_path.to_path_buf()],
+    })
 }
 
 fn spawn_elevated_tun_singbox(
@@ -562,47 +786,22 @@ fn spawn_elevated_tun_singbox(
     binaries_dir: &Path,
     runtime_dir: &Path,
     cfg_path: &Path,
+    session_id: &str,
 ) -> Result<ActiveProcess, String> {
-    let stop_flag = runtime_dir.join("tun-stop.flag");
+    let stop_flag = runtime_dir.join(format!("tun-stop-{session_id}.flag"));
     let _ = std::fs::remove_file(&stop_flag);
-    let runner_script = runtime_dir.join("tun-runner.ps1");
+    let runner_script = runtime_dir.join(format!("tun-runner-{session_id}.ps1"));
     let gui_pid = std::process::id();
 
-    let script = format!(
-        r#"$ErrorActionPreference = "Stop"
-$GuiPid = {gui_pid}
-$StopFlag = "{stop}"
-$Singbox = "{singbox}"
-$Cfg = "{cfg}"
-$WorkDir = "{workdir}"
-$Proc = Start-Process -FilePath $Singbox -ArgumentList @("run", "-c", $Cfg) -WorkingDirectory $WorkDir -PassThru -WindowStyle Hidden
-try {{
-    while (-not $Proc.HasExited) {{
-        if (Test-Path $StopFlag) {{ break }}
-        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
-        Start-Sleep -Milliseconds 500
-    }}
-}} finally {{
-    if ($Proc -and -not $Proc.HasExited) {{
-        Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
-    }}
-    Remove-Item -Path $StopFlag -Force -ErrorAction SilentlyContinue
-}}
-"#,
-        stop = stop_flag.display(),
-        singbox = singbox.display(),
-        cfg = cfg_path.display(),
-        workdir = binaries_dir.display(),
-    );
-
+    let script = build_tun_runner_script(gui_pid, &stop_flag, singbox, cfg_path, binaries_dir);
     std::fs::write(&runner_script, script)
         .map_err(|e| format!("Falha ao preparar script TUN elevado: {e}"))?;
 
     let verb = to_wide_null("runas");
     let file = to_wide_null("powershell.exe");
+    let escaped_script = runner_script.to_string_lossy().replace('"', "\\\"");
     let params_str = format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{}\"",
-        runner_script.display()
+        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{escaped_script}\""
     );
     let params = to_wide_null(&params_str);
 
@@ -616,16 +815,19 @@ try {{
 
     let ok = unsafe { ShellExecuteExW(&mut sei) };
     if ok == 0 {
+        let _ = std::fs::remove_file(&runner_script);
+        let _ = std::fs::remove_file(cfg_path);
         return Err(
             "Permissão de administrador cancelada. Use o modo Proxy Leve para conectar sem administrador."
                 .to_string(),
         );
     }
-    if !sei.hProcess.is_null() {
-        unsafe { CloseHandle(sei.hProcess) };
-    }
 
-    Ok(ActiveProcess::ElevatedTun { stop_flag })
+    Ok(ActiveProcess::ElevatedTun {
+        stop_flag,
+        process_handle: OwnedWinHandle(sei.hProcess),
+        session_files: vec![cfg_path.to_path_buf(), runner_script],
+    })
 }
 
 async fn resolve_peer_ip(host: &str) -> Result<String, String> {
@@ -666,13 +868,20 @@ async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u6
     for url in endpoints {
         let start = Instant::now();
         match client.get(url).send().await {
-            Ok(resp) => match resp.text().await {
-                Ok(body) => match parse_and_validate_exit_ip(&body) {
-                    Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
-                    Err(e) => return Err(e),
-                },
-                Err(e) => last_err = format!("Falha ao ler resposta de IP: {e}"),
-            },
+            Ok(resp) => {
+                if !resp.status().is_success() {
+                    last_err = format!("Verificador de IP retornou HTTP {}.", resp.status());
+                    continue;
+                }
+                match resp.text().await {
+                    Ok(body) => match classify_exit_ip_response(&body) {
+                        Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
+                        Err(ExitIpError::BrazilIp(msg)) => return Err(msg),
+                        Err(ExitIpError::InvalidResponse(msg)) => last_err = msg,
+                    },
+                    Err(e) => last_err = format!("Falha ao ler resposta de IP: {e}"),
+                }
+            }
             Err(e) => last_err = format!("O túnel não respondeu ao teste de conexão: {e}"),
         }
     }
@@ -727,5 +936,95 @@ mod tests {
         assert_eq!(v["mode"], "quick");
         assert_eq!(v["transport"], "proxy");
         assert_eq!(v["proxyPort"], 10808);
+    }
+
+    #[test]
+    fn tun_runner_script_safely_escapes_spaces_quotes_and_dollar_injection() {
+        let script = build_tun_runner_script(
+            4321,
+            Path::new(r"C:\Users\João Silva\O'Brien $(calc)\stop.flag"),
+            Path::new(r"C:\Program Files\Discord Tunnel\sing-box.exe"),
+            Path::new(r"C:\Users\João Silva\AppData\Roaming\config.json"),
+            Path::new(r"C:\Program Files\Discord Tunnel"),
+        );
+        assert!(script.contains(r"$StopFlag = 'C:\Users\João Silva\O''Brien $(calc)\stop.flag'"));
+        assert!(script.contains(r"$Cfg = 'C:\Users\João Silva\AppData\Roaming\config.json'"));
+        assert!(!script.contains(r#"@("run", "-c", $Cfg)"#));
+        assert!(script.contains(r#"('"' + $Cfg"#) || script.contains(r#"'\"' + $Cfg"#) || script.contains(r#"$QuotedCfg = '"' + $Cfg"#));
+    }
+
+    #[test]
+    fn classifies_brazil_ip_separately_from_rate_limit_or_invalid_json() {
+        assert!(matches!(
+            classify_exit_ip_response(r#"{"ip":"200.1.2.3","country":"BR"}"#),
+            Err(ExitIpError::BrazilIp(_))
+        ));
+        assert!(matches!(
+            classify_exit_ip_response("<html>429 Too Many Requests</html>"),
+            Err(ExitIpError::InvalidResponse(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_connect_transitions_state_to_error_instead_of_staying_connecting() {
+        let manager = TunnelManager::new();
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            mode: TunnelMode::WireGuard,
+            wireguard_conf_raw: None,
+            ..AppSettings::default()
+        };
+        let res = manager
+            .connect(&settings, dir.path(), dir.path(), false, |_| {})
+            .await;
+        assert!(res.is_err());
+        assert!(matches!(manager.state().await, TunnelState::Error { .. }));
+    }
+
+    #[tokio::test]
+    async fn exit_watcher_detects_unexpected_sidecar_crash() {
+        let manager = TunnelManager::new();
+        let job = KillOnCloseJob::new().unwrap();
+        let child = Command::new("cmd")
+            .args(["/C", "exit 1"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+
+        let gen = manager.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut guard = manager.inner.lock().await;
+            guard.active = Some(ActiveProcess::Direct {
+                child,
+                _job: job,
+                session_files: Vec::new(),
+            });
+            guard.state = TunnelState::Connected {
+                exit_ip: "1.2.3.4".to_string(),
+                country: "US".to_string(),
+                server_name: "test".to_string(),
+                latency_ms: 10,
+                mode: TunnelMode::Quick,
+                transport: TransportMode::Proxy,
+                proxy_port: Some(10808),
+            };
+        }
+
+        let observed = Arc::new(std::sync::Mutex::new(None::<TunnelState>));
+        let obs_clone = Arc::clone(&observed);
+        manager.spawn_exit_watcher(
+            gen,
+            Arc::new(move |st| {
+                *obs_clone.lock().unwrap() = Some(st);
+            }),
+        );
+
+        tokio::time::sleep(Duration::from_millis(2400)).await;
+        assert!(matches!(manager.state().await, TunnelState::Error { .. }));
+        assert!(matches!(
+            observed.lock().unwrap().as_ref(),
+            Some(TunnelState::Error { .. })
+        ));
     }
 }

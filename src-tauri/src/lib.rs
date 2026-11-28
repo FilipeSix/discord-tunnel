@@ -185,7 +185,22 @@ async fn perform_connect(
 
     if settings.auto_restart_discord {
         if let TunnelState::Connected { proxy_port, .. } = &connected {
-            let _ = restart_primary_discord_if_found(*proxy_port);
+            let port = *proxy_port;
+            let restart_res = tokio::task::spawn_blocking(move || {
+                let installs = detect_installations();
+                if let Some(primary) = pick_primary_discord(&installs) {
+                    restart_discord(&primary.exe_path, port)
+                } else {
+                    Ok(())
+                }
+            })
+            .await
+            .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?;
+
+            if let Err(err) = restart_res {
+                emit_state(app, &TunnelState::Error { message: err.clone() });
+                return Err(err);
+            }
         }
     }
 
@@ -204,7 +219,7 @@ async fn perform_disconnect(app: &AppHandle, state: &AppState) -> TunnelState {
     emit_state(app, &next);
 
     if should_restore_discord_on_disconnect(&prev, auto_restart) {
-        let _ = restart_primary_discord_if_found(None);
+        let _ = tokio::task::spawn_blocking(|| restart_primary_discord_if_found(None)).await;
     }
 
     next
@@ -261,7 +276,9 @@ async fn restart_discord_now(state: State<'_, AppState>) -> Result<(), String> {
         TunnelState::Connected { proxy_port, .. } => proxy_port,
         _ => None,
     };
-    restart_primary_discord_if_found(proxy_port)
+    tokio::task::spawn_blocking(move || restart_primary_discord_if_found(proxy_port))
+        .await
+        .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?
 }
 
 fn show_main_window(app: &AppHandle) {

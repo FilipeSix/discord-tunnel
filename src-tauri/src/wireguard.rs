@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::net::IpAddr;
 use thiserror::Error;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -25,6 +26,8 @@ pub enum WireGuardParseError {
     InvalidEndpoint(String),
     #[error("Porta inválida no Endpoint do WireGuard: {0}.")]
     InvalidPort(String),
+    #[error("Endereço IP/CIDR inválido no campo {0}: {1}.")]
+    InvalidAddress(&'static str, String),
     #[error("Valor numérico inválido no campo {0}: {1}.")]
     InvalidNumber(&'static str, String),
 }
@@ -34,6 +37,18 @@ enum Section {
     None,
     Interface,
     Peer,
+    IgnoredPeer,
+}
+
+fn strip_inline_comment(raw: &str) -> &str {
+    let mut end = raw.len();
+    for (idx, ch) in raw.char_indices() {
+        if ch == '#' || ch == ';' {
+            end = idx;
+            break;
+        }
+    }
+    raw[..end].trim()
 }
 
 fn split_csv(val: &str) -> Vec<String> {
@@ -42,6 +57,43 @@ fn split_csv(val: &str) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
+}
+
+fn normalize_and_validate_cidr(
+    field: &'static str,
+    raw: &str,
+) -> Result<String, WireGuardParseError> {
+    let trimmed = raw.trim();
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let ip: IpAddr = ip_part
+            .trim()
+            .parse()
+            .map_err(|_| WireGuardParseError::InvalidAddress(field, trimmed.to_string()))?;
+        let prefix: u8 = prefix_part
+            .trim()
+            .parse()
+            .map_err(|_| WireGuardParseError::InvalidAddress(field, trimmed.to_string()))?;
+        let max_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            return Err(WireGuardParseError::InvalidAddress(
+                field,
+                trimmed.to_string(),
+            ));
+        }
+        Ok(format!("{ip}/{prefix}"))
+    } else {
+        let ip: IpAddr = trimmed
+            .parse()
+            .map_err(|_| WireGuardParseError::InvalidAddress(field, trimmed.to_string()))?;
+        let default_prefix = match ip {
+            IpAddr::V4(_) => 32,
+            IpAddr::V6(_) => 128,
+        };
+        Ok(format!("{ip}/{default_prefix}"))
+    }
 }
 
 fn parse_endpoint(raw: &str) -> Result<(String, u16), WireGuardParseError> {
@@ -77,6 +129,7 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
     let cleaned = content.trim_start_matches('\u{feff}');
     let mut section = Section::None;
     let mut saw_any_entry = false;
+    let mut saw_first_peer = false;
 
     let mut private_key: Option<String> = None;
     let mut addresses: Vec<String> = Vec::new();
@@ -90,15 +143,22 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
     let mut persistent_keepalive: Option<u16> = None;
 
     for raw_line in cleaned.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+        let line = strip_inline_comment(raw_line.trim());
+        if line.is_empty() {
             continue;
         }
         if line.starts_with('[') && line.ends_with(']') {
             let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
             section = match name.as_str() {
                 "interface" => Section::Interface,
-                "peer" => Section::Peer,
+                "peer" => {
+                    if !saw_first_peer {
+                        saw_first_peer = true;
+                        Section::Peer
+                    } else {
+                        Section::IgnoredPeer
+                    }
+                }
                 _ => Section::None,
             };
             saw_any_entry = true;
@@ -114,12 +174,19 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
         match section {
             Section::Interface => match key.as_str() {
                 "privatekey" if !val.is_empty() => private_key = Some(val.to_string()),
-                "address" => addresses.extend(split_csv(val)),
+                "address" => {
+                    for item in split_csv(val) {
+                        addresses.push(normalize_and_validate_cidr("Address", &item)?);
+                    }
+                }
                 "dns" => dns.extend(split_csv(val)),
                 "mtu" if !val.is_empty() => {
                     let parsed = val
                         .parse::<u16>()
                         .map_err(|_| WireGuardParseError::InvalidNumber("MTU", val.to_string()))?;
+                    if parsed < 576 {
+                        return Err(WireGuardParseError::InvalidNumber("MTU", val.to_string()));
+                    }
                     mtu = Some(parsed);
                 }
                 _ => {}
@@ -128,16 +195,27 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
                 "publickey" if !val.is_empty() => public_key = Some(val.to_string()),
                 "presharedkey" if !val.is_empty() => preshared_key = Some(val.to_string()),
                 "endpoint" => endpoint = Some(parse_endpoint(val)?),
-                "allowedips" => allowed_ips.extend(split_csv(val)),
+                "allowedips" => {
+                    for item in split_csv(val) {
+                        allowed_ips.push(normalize_and_validate_cidr("AllowedIPs", &item)?);
+                    }
+                }
                 "persistentkeepalive" if !val.is_empty() => {
-                    let parsed = val.parse::<u16>().map_err(|_| {
-                        WireGuardParseError::InvalidNumber("PersistentKeepalive", val.to_string())
-                    })?;
-                    persistent_keepalive = Some(parsed);
+                    if val.eq_ignore_ascii_case("off") || val == "0" {
+                        persistent_keepalive = None;
+                    } else {
+                        let parsed = val.parse::<u16>().map_err(|_| {
+                            WireGuardParseError::InvalidNumber(
+                                "PersistentKeepalive",
+                                val.to_string(),
+                            )
+                        })?;
+                        persistent_keepalive = Some(parsed);
+                    }
                 }
                 _ => {}
             },
-            Section::None => {}
+            Section::None | Section::IgnoredPeer => {}
         }
     }
 
@@ -208,7 +286,10 @@ mod tests {
 
     #[test]
     fn rejects_empty_and_missing_required_fields_with_portuguese_message() {
-        assert_eq!(parse_wireguard_conf("   \r\n# only comments"), Err(WireGuardParseError::EmptyConfig));
+        assert_eq!(
+            parse_wireguard_conf("   \r\n# only comments"),
+            Err(WireGuardParseError::EmptyConfig)
+        );
 
         let missing_pk = "[Interface]\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
         let err = parse_wireguard_conf(missing_pk).unwrap_err();
@@ -226,5 +307,26 @@ mod tests {
             parse_wireguard_conf(bad_port),
             Err(WireGuardParseError::InvalidPort(_))
         ));
+    }
+
+    #[test]
+    fn handles_multiple_peers_inline_comments_bare_address_and_keepalive_off() {
+        let raw = "[Interface] # my interface\nPrivateKey = k1=\nAddress = 10.2.0.2 # bare ipv4\nMTU = 1380 # proton\n[Peer] # primary\nPublicKey = p1=\nPresharedKey = psk1=\nAllowedIPs = 0.0.0.0/0 # all\nEndpoint = 149.40.50.10:51820 # us\nPersistentKeepalive = off\n[Peer] # second peer must not overwrite or merge\nPublicKey = p2=\nAllowedIPs = 10.9.0.0/24\nEndpoint = 198.51.100.2:51820\n";
+        let cfg = parse_wireguard_conf(raw).expect("valid config with inline comments & 2 peers");
+        assert_eq!(cfg.addresses, vec!["10.2.0.2/32"]);
+        assert_eq!(cfg.public_key, "p1=");
+        assert_eq!(cfg.preshared_key.as_deref(), Some("psk1="));
+        assert_eq!(cfg.endpoint_host, "149.40.50.10");
+        assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0"]);
+        assert_eq!(cfg.persistent_keepalive, None);
+    }
+
+    #[test]
+    fn rejects_invalid_address_and_zero_mtu() {
+        let bad_addr = "[Interface]\nPrivateKey = k=\nAddress = not-an-ip/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
+        assert!(parse_wireguard_conf(bad_addr).is_err());
+
+        let zero_mtu = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\nMTU = 0\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
+        assert!(parse_wireguard_conf(zero_mtu).is_err());
     }
 }

@@ -95,6 +95,29 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
     found
 }
 
+pub fn wait_until_exited<F>(
+    mut is_running: F,
+    max_checks: usize,
+    interval: std::time::Duration,
+) -> Result<(), String>
+where
+    F: FnMut() -> bool,
+{
+    for _ in 0..max_checks {
+        if !is_running() {
+            return Ok(());
+        }
+        std::thread::sleep(interval);
+    }
+    if !is_running() {
+        return Ok(());
+    }
+    Err(
+        "Não foi possível fechar o Discord automaticamente (ele pode estar rodando como Administrador). Feche o Discord manualmente e clique em Reiniciar."
+            .to_string(),
+    )
+}
+
 pub fn restart_discord(exe_path: &Path, socks_port: Option<u16>) -> Result<(), String> {
     if !exe_path.is_file() {
         return Err(format!(
@@ -107,12 +130,18 @@ pub fn restart_discord(exe_path: &Path, socks_port: Option<u16>) -> Result<(), S
         .and_then(|n| n.to_str())
         .ok_or_else(|| "Nome do executável do Discord inválido.".to_string())?;
 
-    let _ = Command::new("taskkill")
-        .args(["/F", "/IM", exe_name])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output();
+    if is_process_running(exe_name) {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/IM", exe_name])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output();
 
-    std::thread::sleep(std::time::Duration::from_millis(600));
+        wait_until_exited(
+            || is_process_running(exe_name),
+            12,
+            std::time::Duration::from_millis(200),
+        )?;
+    }
 
     let mut cmd = Command::new(exe_path);
     if let Some(port) = socks_port {
@@ -170,5 +199,22 @@ mod tests {
                 "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
             ]
         );
+    }
+
+    #[test]
+    fn wait_for_process_exit_returns_error_when_elevated_discord_refuses_to_close() {
+        let err = wait_until_exited(|| true, 3, std::time::Duration::from_millis(1)).unwrap_err();
+        assert!(err.contains("Administrador"));
+
+        let mut checks = 0;
+        wait_until_exited(
+            || {
+                checks += 1;
+                checks < 2
+            },
+            5,
+            std::time::Duration::from_millis(1),
+        )
+        .expect("should succeed once process exits");
     }
 }

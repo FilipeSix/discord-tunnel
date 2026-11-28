@@ -1,4 +1,4 @@
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use crate::vpngate::OpenVpnConfig;
 use crate::wireguard::WireGuardConfig;
@@ -7,9 +7,22 @@ pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "Discord.exe",
     "discord.exe",
     "DiscordPTB.exe",
+    "discordptb.exe",
     "DiscordCanary.exe",
+    "discordcanary.exe",
     "DiscordSystemHelper.exe",
-    "Update.exe",
+    "discordsystemhelper.exe",
+];
+
+pub const DISCORD_UPDATE_PATH_REGEX: &str = r"(?i)\\Discord(PTB|Canary)?\\Update\.exe$";
+
+pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
+    "discord.com",
+    "discord.gg",
+    "discord.media",
+    "discordapp.com",
+    "discordapp.net",
+    "discordcdn.com",
 ];
 
 pub enum SingboxMode<'a> {
@@ -33,8 +46,6 @@ pub enum SingboxMode<'a> {
     },
 }
 
-use serde_json::json;
-
 fn peer_cidr(ip: &str) -> String {
     let trimmed = ip.trim();
     if trimmed.contains('/') {
@@ -46,9 +57,14 @@ fn peer_cidr(ip: &str) -> String {
     }
 }
 
-fn wireguard_endpoint(wg: &WireGuardConfig) -> Value {
+fn wireguard_has_ipv6(wg: &WireGuardConfig) -> bool {
+    wg.addresses.iter().any(|a| a.contains(':'))
+}
+
+fn wireguard_endpoint(wg: &WireGuardConfig, peer_address_override: Option<&str>) -> Value {
+    let peer_addr = peer_address_override.unwrap_or(&wg.endpoint_host);
     let mut peer = json!({
-        "address": wg.endpoint_host,
+        "address": peer_addr,
         "port": wg.endpoint_port,
         "public_key": wg.public_key,
         "allowed_ips": wg.allowed_ips,
@@ -69,7 +85,7 @@ fn wireguard_endpoint(wg: &WireGuardConfig) -> Value {
     })
 }
 
-fn openvpn_endpoint(ovpn: &OpenVpnConfig) -> Value {
+fn openvpn_endpoint(ovpn: &OpenVpnConfig, peer_address_override: Option<&str>) -> Value {
     let fallback = ovpn
         .data_ciphers
         .first()
@@ -79,9 +95,10 @@ fn openvpn_endpoint(ovpn: &OpenVpnConfig) -> Value {
     json!({
         "type": "openvpn-client",
         "tag": "tunnel-out",
-        "server": ovpn.server,
+        "server": peer_address_override.unwrap_or(&ovpn.server),
         "server_port": ovpn.server_port,
         "network": ovpn.network,
+        "route_no_pull": true,
         "data_ciphers": ovpn.data_ciphers,
         "data_ciphers_fallback": fallback,
         "auth": ovpn.auth,
@@ -93,19 +110,24 @@ fn openvpn_endpoint(ovpn: &OpenVpnConfig) -> Value {
     })
 }
 
-fn build_proxy_config(listen_port: u16, endpoint: Value) -> Value {
+fn build_proxy_config(listen_port: u16, endpoint: Value, supports_ipv6: bool) -> Value {
+    let mut dns = json!({
+        "servers": [
+            { "tag": "local-dns", "type": "local" },
+            { "tag": "remote-dns", "type": "udp", "server": "1.1.1.1", "detour": "tunnel-out" }
+        ],
+        "final": "remote-dns"
+    });
+    if !supports_ipv6 {
+        dns["strategy"] = json!("ipv4_only");
+    }
+
     json!({
         "log": {
             "level": "info",
             "timestamp": true
         },
-        "dns": {
-            "servers": [
-                { "tag": "local-dns", "type": "local" },
-                { "tag": "remote-dns", "type": "udp", "server": "1.1.1.1", "detour": "tunnel-out" }
-            ],
-            "final": "remote-dns"
-        },
+        "dns": dns,
         "inbounds": [
             {
                 "type": "mixed",
@@ -126,12 +148,17 @@ fn build_proxy_config(listen_port: u16, endpoint: Value) -> Value {
     })
 }
 
-fn build_tun_config(endpoint: Value, resolved_peer_ip: &str, probe_port: Option<u16>) -> Value {
+fn build_tun_config(
+    endpoint: Value,
+    resolved_peer_ip: &str,
+    probe_port: Option<u16>,
+    supports_ipv6: bool,
+) -> Value {
     let mut inbounds = vec![json!({
         "type": "tun",
         "tag": "tun-in",
         "interface_name": "discord-tun",
-        "address": ["172.19.0.1/30"],
+        "address": ["172.19.0.1/30", "fdfe:dcba:9876::1/126"],
         "auto_route": true,
         "strict_route": true,
         "stack": "mixed",
@@ -139,9 +166,26 @@ fn build_tun_config(endpoint: Value, resolved_peer_ip: &str, probe_port: Option<
             "10.0.0.0/8",
             "172.16.0.0/12",
             "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10",
             peer_cidr(resolved_peer_ip)
         ]
     })];
+
+    let mut dns_rules = vec![
+        json!({
+            "process_name": DISCORD_PROCESS_NAMES,
+            "server": "remote-dns"
+        }),
+        json!({
+            "process_path_regex": [DISCORD_UPDATE_PATH_REGEX],
+            "server": "remote-dns"
+        }),
+        json!({
+            "domain_suffix": DISCORD_DOMAIN_SUFFIXES,
+            "server": "remote-dns"
+        }),
+    ];
 
     let mut rules = vec![
         json!({ "action": "sniff" }),
@@ -156,9 +200,29 @@ fn build_tun_config(endpoint: Value, resolved_peer_ip: &str, probe_port: Option<
             "listen": "127.0.0.1",
             "listen_port": port
         }));
+        dns_rules.insert(
+            0,
+            json!({
+                "inbound": ["probe-in"],
+                "server": "remote-dns"
+            }),
+        );
         rules.push(json!({
             "inbound": ["probe-in"],
             "outbound": "tunnel-out"
+        }));
+    }
+
+    if !supports_ipv6 {
+        rules.push(json!({
+            "process_name": DISCORD_PROCESS_NAMES,
+            "ip_version": 6,
+            "action": "reject"
+        }));
+        rules.push(json!({
+            "process_path_regex": [DISCORD_UPDATE_PATH_REGEX],
+            "ip_version": 6,
+            "action": "reject"
         }));
     }
 
@@ -166,25 +230,29 @@ fn build_tun_config(endpoint: Value, resolved_peer_ip: &str, probe_port: Option<
         "process_name": DISCORD_PROCESS_NAMES,
         "outbound": "tunnel-out"
     }));
+    rules.push(json!({
+        "process_path_regex": [DISCORD_UPDATE_PATH_REGEX],
+        "outbound": "tunnel-out"
+    }));
+
+    let mut dns = json!({
+        "servers": [
+            { "tag": "local-dns", "type": "local" },
+            { "tag": "remote-dns", "type": "udp", "server": "1.1.1.1", "detour": "tunnel-out" }
+        ],
+        "rules": dns_rules,
+        "final": "local-dns"
+    });
+    if !supports_ipv6 {
+        dns["strategy"] = json!("ipv4_only");
+    }
 
     json!({
         "log": {
             "level": "info",
             "timestamp": true
         },
-        "dns": {
-            "servers": [
-                { "tag": "local-dns", "type": "local" },
-                { "tag": "remote-dns", "type": "udp", "server": "1.1.1.1", "detour": "tunnel-out" }
-            ],
-            "rules": [
-                {
-                    "process_name": DISCORD_PROCESS_NAMES,
-                    "server": "remote-dns"
-                }
-            ],
-            "final": "local-dns"
-        },
+        "dns": dns,
         "inbounds": inbounds,
         "endpoints": [endpoint],
         "outbounds": [
@@ -203,21 +271,33 @@ fn build_tun_config(endpoint: Value, resolved_peer_ip: &str, probe_port: Option<
 pub fn build_singbox_config(mode: SingboxMode<'_>) -> Value {
     match mode {
         SingboxMode::OpenVpnProxy { listen_port, ovpn } => {
-            build_proxy_config(listen_port, openvpn_endpoint(ovpn))
+            build_proxy_config(listen_port, openvpn_endpoint(ovpn, None), false)
         }
         SingboxMode::OpenVpnTun {
             ovpn,
             resolved_peer_ip,
             probe_port,
-        } => build_tun_config(openvpn_endpoint(ovpn), resolved_peer_ip, probe_port),
-        SingboxMode::WireGuardProxy { listen_port, wg } => {
-            build_proxy_config(listen_port, wireguard_endpoint(wg))
-        }
+        } => build_tun_config(
+            openvpn_endpoint(ovpn, Some(resolved_peer_ip)),
+            resolved_peer_ip,
+            probe_port,
+            false,
+        ),
+        SingboxMode::WireGuardProxy { listen_port, wg } => build_proxy_config(
+            listen_port,
+            wireguard_endpoint(wg, None),
+            wireguard_has_ipv6(wg),
+        ),
         SingboxMode::WireGuardTun {
             wg,
             resolved_peer_ip,
             probe_port,
-        } => build_tun_config(wireguard_endpoint(wg), resolved_peer_ip, probe_port),
+        } => build_tun_config(
+            wireguard_endpoint(wg, Some(resolved_peer_ip)),
+            resolved_peer_ip,
+            probe_port,
+            wireguard_has_ipv6(wg),
+        ),
     }
 }
 
@@ -323,7 +403,7 @@ mod tests {
         assert_eq!(rules[1]["action"], "hijack-dns");
         let proc_rule = rules
             .iter()
-            .find(|r| r.get("process_name").is_some())
+            .find(|r| r.get("process_name").is_some() && r.get("outbound").is_some())
             .unwrap();
         let procs: Vec<&str> = proc_rule["process_name"]
             .as_array()
@@ -334,6 +414,65 @@ mod tests {
         assert!(procs.contains(&"Discord.exe"));
         assert!(procs.contains(&"discord.exe"));
         assert!(procs.contains(&"DiscordSystemHelper.exe"));
+    }
+
+    #[test]
+    fn tun_seals_ipv6_leaks_svchost_discord_dns_probe_dns_and_hardens_openvpn() {
+        let wg_host = sample_wg("us-free.protonvpn.example", 51820);
+        let cfg = build_singbox_config(SingboxMode::WireGuardTun {
+            wg: &wg_host,
+            resolved_peer_ip: "149.40.50.10",
+            probe_port: Some(10809),
+        });
+
+        let tun_addrs: Vec<&str> = cfg["inbounds"][0]["address"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(tun_addrs.iter().any(|a| a.contains(':')));
+
+        let excludes: Vec<&str> = cfg["inbounds"][0]["route_exclude_address"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap())
+            .collect();
+        assert!(excludes.contains(&"169.254.0.0/16"));
+        assert!(excludes.contains(&"100.64.0.0/10"));
+
+        assert_eq!(cfg["endpoints"][0]["peers"][0]["address"], "149.40.50.10");
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        assert!(dns_rules.iter().any(|r| {
+            r.get("inbound")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x == "probe-in"))
+                .unwrap_or(false)
+                && r["server"] == "remote-dns"
+        }));
+        assert!(dns_rules.iter().any(|r| {
+            r.get("domain_suffix")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x == "discord.com"))
+                .unwrap_or(false)
+                && r["server"] == "remote-dns"
+        }));
+        assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
+
+        assert!(!DISCORD_PROCESS_NAMES.contains(&"Update.exe"));
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules
+            .iter()
+            .any(|r| r.get("process_path_regex").is_some() && r["outbound"] == "tunnel-out"));
+
+        let ovpn = sample_ovpn();
+        let ovpn_cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
+            listen_port: 10808,
+            ovpn: &ovpn,
+        });
+        assert_eq!(ovpn_cfg["endpoints"][0]["route_no_pull"], true);
     }
 
     #[test]

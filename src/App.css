@@ -25,15 +25,16 @@ body {
   background: var(--bg);
   color: var(--text);
   user-select: none;
-  overflow: hidden;
+  overflow-x: hidden;
+  overflow-y: auto;
 }
 
 .app-shell {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  padding: 18px;
-  height: 100vh;
+  gap: 12px;
+  padding: 16px 18px;
+  min-height: 100vh;
 }
 
 .app-header {
@@ -115,8 +116,8 @@ body {
 }
 
 .power-btn {
-  width: 146px;
-  height: 146px;
+  width: 130px;
+  height: 130px;
   border-radius: 50%;
   border: 3px solid rgba(88, 101, 242, 0.45);
   background: radial-gradient(circle at 30% 30%, #6875f5, var(--accent));
@@ -372,6 +373,8 @@ body {
 .modal-card {
   width: 100%;
   max-width: 390px;
+  max-height: 92vh;
+  overflow-y: auto;
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: 12px;

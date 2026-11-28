@@ -14,8 +14,10 @@
       {
         "title": "Discord Tunnel",
         "width": 440,
-        "height": 640,
-        "resizable": false
+        "height": 690,
+        "minWidth": 420,
+        "minHeight": 600,
+        "resizable": true
       }
     ],
     "security": {
