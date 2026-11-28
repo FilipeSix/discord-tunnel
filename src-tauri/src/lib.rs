@@ -1,6 +1,8 @@
 pub mod discord;
+pub mod job_object;
 pub mod settings;
 pub mod singbox_config;
+pub mod tunnel;
 pub mod vpngate;
 pub mod wireguard;
 
