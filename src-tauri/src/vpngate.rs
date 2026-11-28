@@ -92,6 +92,15 @@ pub fn parse_ovpn_config(ovpn_text: &str, fallback_ip: &str) -> Result<OpenVpnCo
                     }
                 }
             }
+            "port" => {
+                if let Some(port_s) = parts.next() {
+                    if let Ok(p) = port_s.parse::<u16>() {
+                        if p > 0 {
+                            server_port = p;
+                        }
+                    }
+                }
+            }
             "data-ciphers" => {
                 if let Some(list) = parts.next() {
                     data_ciphers = list
@@ -134,6 +143,32 @@ pub fn parse_ovpn_config(ovpn_text: &str, fallback_ip: &str) -> Result<OpenVpnCo
     })
 }
 
+fn split_csv_line(line: &str) -> Vec<String> {
+    let mut fields = Vec::new();
+    let mut current = String::new();
+    let mut in_quotes = false;
+    let mut chars = line.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => {
+                if in_quotes && chars.peek() == Some(&'"') {
+                    chars.next();
+                    current.push('"');
+                } else {
+                    in_quotes = !in_quotes;
+                }
+            }
+            ',' if !in_quotes => {
+                fields.push(std::mem::take(&mut current));
+            }
+            _ => current.push(ch),
+        }
+    }
+    fields.push(current);
+    fields
+}
+
 pub fn parse_vpngate_csv(csv: &str) -> Vec<VpnGateServer> {
     let mut servers = Vec::new();
     for raw_line in csv.lines() {
@@ -141,7 +176,7 @@ pub fn parse_vpngate_csv(csv: &str) -> Vec<VpnGateServer> {
         if line.is_empty() || line.starts_with('*') || line.starts_with('#') {
             continue;
         }
-        let cols: Vec<&str> = line.split(',').collect();
+        let cols = split_csv_line(line);
         if cols.len() < 15 {
             continue;
         }
@@ -256,5 +291,22 @@ mod tests {
         assert_eq!(ranked_auto[0].country_short, "AR");
         assert_eq!(ranked_auto[1].country_short, "US");
         assert_eq!(ranked_auto[2].country_short, "JP");
+    }
+
+    #[test]
+    fn handles_quoted_commas_in_csv_and_standalone_port_directive() {
+        let ovpn_standalone_port = "dev tun\nproto udp\nremote 198.51.100.42\nport 1194\ncipher AES-128-CBC\nauth SHA1\n<ca>\nCA\n</ca>\n<cert>\nCERT\n</cert>\n<key>\nKEY\n</key>\n";
+        let parsed = parse_ovpn_config(ovpn_standalone_port, "198.51.100.42").expect("valid");
+        assert_eq!(parsed.server, "198.51.100.42");
+        assert_eq!(parsed.server_port, 1194);
+
+        let b64 = base64::engine::general_purpose::STANDARD.encode(ovpn_standalone_port);
+        let csv = format!(
+            "us-quoted,198.51.100.42,1000,40,90000000,United States,US,5,1000,50,1000,2weeks,\"University, Dept. CS\",\"Fast, free\",{b64}\n"
+        );
+        let servers = parse_vpngate_csv(&csv);
+        assert_eq!(servers.len(), 1);
+        assert_eq!(servers[0].hostname, "us-quoted");
+        assert_eq!(servers[0].openvpn.server_port, 1194);
     }
 }

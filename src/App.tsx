@@ -67,10 +67,13 @@ export default function App({ api = tauriApi }: AppProps) {
   }, [api]);
 
   async function updateSettings(patch: Partial<AppSettings>) {
-    const next = { ...settings, ...patch };
-    setSettings(next);
+    let nextSnapshot: AppSettings = settings;
+    setSettings((prev) => {
+      nextSnapshot = { ...prev, ...patch };
+      return nextSnapshot;
+    });
     try {
-      const saved = await api.saveSettings(next);
+      const saved = await api.saveSettings(nextSnapshot);
       setSettings(saved);
     } catch (err) {
       setTunnelState({ status: 'error', message: String(err) });
@@ -107,6 +110,10 @@ export default function App({ api = tauriApi }: AppProps) {
     try {
       const result = await api.disconnect();
       setTunnelState(result);
+      const detected = await api.detectDiscord();
+      setInstallations(detected);
+    } catch (err) {
+      setTunnelState({ status: 'error', message: String(err) });
     } finally {
       setBusy(false);
     }
@@ -131,11 +138,17 @@ export default function App({ api = tauriApi }: AppProps) {
 
   async function handleModeChange(mode: TunnelMode) {
     if (tunnelState.status === 'connected') return;
+    if (tunnelState.status === 'error') {
+      setTunnelState({ status: 'disconnected' });
+    }
     await updateSettings({ mode });
   }
 
   async function handleTransportChange(transport: TransportMode) {
     if (tunnelState.status === 'connected') return;
+    if (tunnelState.status === 'error') {
+      setTunnelState({ status: 'disconnected' });
+    }
     await updateSettings({ transport });
   }
 
@@ -146,6 +159,7 @@ export default function App({ api = tauriApi }: AppProps) {
       if (!path) return;
       const saved = await api.importWireguardFile(path);
       setSettings(saved);
+      if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setModalOpen(false);
     } catch (err) {
       setModalError(String(err));
@@ -157,6 +171,7 @@ export default function App({ api = tauriApi }: AppProps) {
     try {
       const saved = await api.importWireguardConf(raw, label);
       setSettings(saved);
+      if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setModalOpen(false);
     } catch (err) {
       setModalError(String(err));

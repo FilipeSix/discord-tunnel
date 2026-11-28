@@ -147,11 +147,22 @@ fn import_wireguard_conf(
     Ok(updated)
 }
 
+const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
+
+pub fn read_wireguard_file_bounded(path: &std::path::Path) -> Result<String, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Não foi possível acessar o arquivo selecionado: {e}"))?;
+    if meta.len() > MAX_WIREGUARD_FILE_BYTES {
+        return Err("Arquivo muito grande para ser uma configuração WireGuard válida (máx. 256 KB).".to_string());
+    }
+    std::fs::read_to_string(path)
+        .map_err(|e| format!("Não foi possível ler o arquivo selecionado: {e}"))
+}
+
 #[tauri::command]
 fn import_wireguard_file(state: State<'_, AppState>, path: String) -> Result<AppSettings, String> {
     let file_path = PathBuf::from(&path);
-    let raw = std::fs::read_to_string(&file_path)
-        .map_err(|e| format!("Não foi possível ler o arquivo selecionado: {e}"))?;
+    let raw = read_wireguard_file_bounded(&file_path)?;
     let label = file_path
         .file_name()
         .and_then(|n| n.to_str())
@@ -387,8 +398,14 @@ pub fn run() {
             detect_discord,
             restart_discord_now,
         ])
-        .run(tauri::generate_context!())
-        .expect("erro ao iniciar o Discord Tunnel");
+        .build(tauri::generate_context!())
+        .expect("erro ao construir o Discord Tunnel")
+        .run(|app_handle, event| {
+            if let tauri::RunEvent::Exit = event {
+                let state = app_handle.state::<AppState>();
+                state.tunnel.disconnect_blocking();
+            }
+        });
 }
 
 #[cfg(test)]
@@ -459,5 +476,14 @@ mod tests {
             &TunnelState::Disconnected,
             true
         ));
+    }
+
+    #[test]
+    fn rejects_oversized_wireguard_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("huge.conf");
+        std::fs::write(&big, vec![b'a'; 300_000]).unwrap();
+        let err = read_wireguard_file_bounded(&big).unwrap_err();
+        assert!(err.contains("grande"));
     }
 }

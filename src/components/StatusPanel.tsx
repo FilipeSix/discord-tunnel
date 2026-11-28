@@ -83,6 +83,7 @@ export function StatusPanel({
               type="button"
               className="icon-btn"
               title="Reiniciar Discord agora"
+              disabled={busy}
               onClick={onRestartDiscord}
             >
               <RefreshCw size={13} />

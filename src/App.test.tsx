@@ -112,4 +112,67 @@ describe('Discord Tunnel App', () => {
       expect(screen.getByRole('button', { name: /Trocar servidor/i })).toBeInTheDocument();
     });
   });
+
+  it('opens WireGuard modal when clicking CONECTAR without imported .conf and supports paste import', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('tab', { name: /WireGuard/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /WireGuard/i }));
+    fireEvent.click(screen.getByRole('button', { name: /^conectar$/i }));
+
+    await waitFor(() => {
+      expect(screen.getByRole('dialog', { name: /Importar WireGuard/i })).toBeInTheDocument();
+    });
+    expect(api.connect).not.toHaveBeenCalled();
+
+    const confText = '[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820';
+    fireEvent.change(screen.getByPlaceholderText(/PrivateKey/i), { target: { value: confText } });
+    fireEvent.click(screen.getByRole('button', { name: /Salvar configuração/i }));
+
+    await waitFor(() => {
+      expect(api.importWireguardConf).toHaveBeenCalledWith(confText, 'proton-wireguard.conf');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('disconnects cleanly and switches country when connected', async () => {
+    const api = makeMockApi({
+      switchCountry: vi.fn(async (country) => ({
+        status: 'connected' as const,
+        exitIp: '198.51.100.10',
+        country,
+        serverName: 'us-node',
+        latencyMs: 95,
+        mode: 'quick' as const,
+        transport: 'proxy' as const,
+        proxyPort: 10808,
+      })),
+    });
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^conectar$/i })).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^conectar$/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: /^desconectar$/i })).toBeInTheDocument();
+    });
+
+    fireEvent.change(screen.getByLabelText(/País/i), { target: { value: 'US' } });
+    await waitFor(() => {
+      expect(api.switchCountry).toHaveBeenCalledWith('US');
+      expect(screen.getByText(/198\.51\.100\.10/)).toBeInTheDocument();
+    });
+
+    fireEvent.click(screen.getByRole('button', { name: /^desconectar$/i }));
+    await waitFor(() => {
+      expect(api.disconnect).toHaveBeenCalled();
+      expect(screen.getByText(/Desconectado/i)).toBeInTheDocument();
+    });
+  });
 });
