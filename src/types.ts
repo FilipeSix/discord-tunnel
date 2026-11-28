@@ -6,6 +6,8 @@ export interface ProfileTestResult { profileId: string; latencyMs: number | null
 export interface HealthSnapshot { status: 'idle' | 'healthy' | 'degraded'; message: string; checkedAt: number | null; consecutiveFailures: number }
 
 export interface AppSettings {
+  platform?: 'windows' | 'linux';
+  tunAvailable?: boolean;
   mode: TunnelMode;
   transport: TransportMode;
   country: string;

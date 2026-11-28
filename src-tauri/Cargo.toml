@@ -1,7 +1,7 @@
 [package]
 name = "discord-tunnel"
-version = "0.4.1"
-description = "Split tunneling gratuito para Discord no Windows"
+version = "0.5.0"
+description = "Split tunneling gratuito para Discord no Windows e Linux"
 authors = ["Discord Tunnel"]
 edition = "2021"
 
@@ -16,7 +16,6 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-winreg = "0.56"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -24,6 +23,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "soc
 base64 = "0.22"
 getrandom = "0.2"
 thiserror = "2"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",

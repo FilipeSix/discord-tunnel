@@ -462,9 +462,10 @@ mod tests {
 
     #[test]
     fn generated_configs_pass_real_singbox_check_binary() {
-        let singbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
-            .join("sing-box-x86_64-pc-windows-msvc.exe");
+        let singbox = crate::tunnel::find_singbox_binary(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"),
+        )
+        .unwrap();
         assert!(
             singbox.exists(),
             "sing-box binary missing at {}",

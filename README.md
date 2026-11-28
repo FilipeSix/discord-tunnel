@@ -1,6 +1,10 @@
 # Discord Tunnel
 
-## Estado atual (0.4.1)
+## Desenvolvimento atual (0.5.0 — prévia Linux)
+
+A versão publicada para Windows é a 0.4.1. A próxima versão acrescenta uma implementação inicial para Linux x86_64, priorizando Arch e Discord nativo, em Proxy leve. Perfis usam o Secret Service da sessão, e o início automático usa XDG Autostart. TUN, Flatpak e Snap ainda não são suportados no Linux. Consulte [instalação, dependências e validação Linux](docs/linux.md).
+
+## Recursos da base 0.4.1
 
 - Interface atualizada em React 19 e Lucide, com tema grafite, preferências recolhíveis e um novo ícone em múltiplas resoluções.
 

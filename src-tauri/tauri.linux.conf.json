@@ -1,0 +1,12 @@
+{
+  "bundle": {
+    "targets": ["appimage", "deb"],
+    "category": "Network",
+    "shortDescription": "Uma rota dedicada ao Discord",
+    "linux": {
+      "deb": {
+        "depends": ["libsecret-tools"]
+      }
+    }
+  }
+}

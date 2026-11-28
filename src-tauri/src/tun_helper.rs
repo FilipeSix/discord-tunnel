@@ -1,4 +1,3 @@
-use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpStream};
@@ -14,26 +13,11 @@ const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 
 use crate::job_object::KillOnCloseJob;
 use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
+pub use crate::tun_protocol::{TunEndpointPayload, TunHelperRequest};
 use crate::tunnel::find_singbox_binary;
-use crate::vpngate::{is_public_unicast_ip, validate_openvpn_config, OpenVpnConfig};
-use crate::wireguard::WireGuardConfig;
+use crate::vpngate::{is_public_unicast_ip, validate_openvpn_config};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum TunEndpointPayload {
-    OpenVpn { ovpn: OpenVpnConfig },
-    WireGuard { wg: WireGuardConfig },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunHelperRequest {
-    pub endpoint: TunEndpointPayload,
-    pub resolved_peer_ip: String,
-    pub probe: ProbeConfig,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunHelperArgs {
@@ -253,6 +237,7 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wireguard::WireGuardConfig;
 
     #[test]
     fn parses_tun_helper_args_and_rejects_short_token() {

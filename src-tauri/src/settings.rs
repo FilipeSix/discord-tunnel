@@ -15,6 +15,13 @@ pub enum TransportMode {
     Tun,
 }
 
+pub fn validate_transport(transport: TransportMode) -> Result<(), String> {
+    if !cfg!(windows) && transport == TransportMode::Tun {
+        return Err("O TUN ainda não está disponível no Linux. Use Proxy leve.".into());
+    }
+    Ok(())
+}
+
 fn default_true() -> bool {
     true
 }
@@ -75,12 +82,12 @@ pub fn load_settings(path: &Path) -> AppSettings {
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::private_fs::create_private_dir(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, serialized)?;
+    crate::private_fs::write_private(&tmp, serialized)?;
     std::fs::rename(&tmp, path)
 }
 

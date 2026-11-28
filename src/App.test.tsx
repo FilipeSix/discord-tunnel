@@ -92,6 +92,18 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
 }
 
 describe('Discord Tunnel App', () => {
+  it('uses Linux session labels and disables the unavailable TUN transport', async () => {
+    const api = makeMockApi();
+    const defaults = await api.getSettings();
+    api.getSettings = vi.fn(async () => ({ ...defaults, platform: 'linux' as const, tunAvailable: false }));
+    render(<App api={api} />);
+    await screen.findByText(/Linux: Proxy leve disponível/);
+    expect(screen.getByRole('option', { name: /TUN.*indisponível no Linux/ })).toBeDisabled();
+    fireEvent.click(screen.getByText('Preferências'));
+    const startup = screen.getByRole('checkbox', { name: /Iniciar com a sessão/ });
+    fireEvent.click(startup);
+    await waitFor(() => expect(api.saveSettings).toHaveBeenCalledWith(expect.objectContaining({ startWithWindows: true, transport: 'proxy' })));
+  });
   const connected: TunnelState = { status: 'connected', exitIp: '198.51.100.10', country: 'AR', serverName: 'ar-fast', latencyMs: 38, mode: 'quick', transport: 'proxy', proxyPort: 10808 };
 
   it('supports Escape and restores keyboard focus after closing a modal', async () => {

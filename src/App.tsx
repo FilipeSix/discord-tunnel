@@ -430,7 +430,7 @@ export default function App({ api = tauriApi }: AppProps) {
         </button>
       </footer>
 
-      <div className="app-meta"><span>GRATUITO · SEM ANÚNCIOS</span><span>v0.4.1</span></div>
+      <div className="app-meta"><span>{settings.platform === 'linux' ? 'LINUX · GRATUITO' : 'GRATUITO · SEM ANÚNCIOS'}</span><span>v0.5.0</span></div>
 
       <WireGuardModal
         open={wgModalOpen}
