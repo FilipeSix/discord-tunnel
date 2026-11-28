@@ -14,7 +14,7 @@
       {
         "title": "Discord Tunnel",
         "width": 440,
-        "height": 620,
+        "height": 640,
         "resizable": false
       }
     ],
@@ -28,6 +28,12 @@
     "icon": [
       "icons/icon.png",
       "icons/icon.ico"
-    ]
+    ],
+    "externalBin": [
+      "binaries/sing-box"
+    ],
+    "resources": {
+      "binaries/wintun.dll": "wintun.dll"
+    }
   }
 }
