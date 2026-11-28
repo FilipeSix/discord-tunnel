@@ -26,7 +26,14 @@ Para gerar pacotes:
 pnpm tauri build --bundles appimage,deb -- --locked
 ```
 
-O AppImage é a opção de teste para Arch. Se o sistema não tiver FUSE, utilize `APPIMAGE_EXTRACT_AND_RUN=1 ./Discord_Tunnel_0.5.0_amd64.AppImage`, substituindo o nome pelo arquivo gerado. Os pacotes do workflow são compilados em Ubuntu 24.04 e exigem bibliotecas compatíveis. O `.deb` destina-se a sistemas Debian/Ubuntu compatíveis com essa base; não é um pacote Arch.
+O AppImage é a opção de teste para Arch. Depois de extrair o ZIP do artefato, permita a execução do arquivo. Para abri-lo sem depender de FUSE:
+
+```bash
+chmod +x "Discord Tunnel_0.5.0_amd64.AppImage"
+APPIMAGE_EXTRACT_AND_RUN=1 "./Discord Tunnel_0.5.0_amd64.AppImage"
+```
+
+Os pacotes do workflow são compilados em Ubuntu 24.04 e exigem bibliotecas compatíveis. O `.deb` destina-se a sistemas Debian/Ubuntu compatíveis com essa base; não é um pacote Arch.
 
 ## Integração com o desktop
 
@@ -39,5 +46,7 @@ O AppImage é a opção de teste para Arch. Se o sistema não tiver FUSE, utiliz
 ## Validação
 
 O workflow `Linux Preview` testa o código em Ubuntu x86_64, usando um chaveiro de sessão isolado, e tenta gerar AppImage e `.deb`. Isso não substitui testar no Arch, no ambiente gráfico e na rede do usuário.
+
+Validação da prévia: 49 testes Rust aprovados no Linux, 53 no Windows e 18 testes da interface; dois testes de rede ignorados em cada suíte Rust. AppImage e `.deb` gerados no CI, com sidecar incluído e teste de inicialização do AppImage aprovado. Pacotes disponíveis no artefato `linux-x64-preview` da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46199198027).
 
 Antes de considerar o suporte estável, testar no Arch: abertura do AppImage, detecção e reinício do Discord, conexão e cancelamento nos dois protocolos, reconexão, chaveiro bloqueado/desbloqueado, início com a sessão, bandeja, Wayland/X11, chamada de voz e transmissão por pelo menos dez minutos. Proxy Chromium não garante que toda a mídia UDP do Discord passe pelo túnel; o TUN Linux ainda precisa de implementação e validação próprias.
