@@ -175,4 +175,34 @@ describe('Discord Tunnel App', () => {
       expect(screen.getByText(/Desconectado/i)).toBeInTheDocument();
     });
   });
+
+  it('persists transport change to TUN and mode change to WireGuard without reverting', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+
+    await waitFor(() => {
+      expect(screen.getByLabelText(/Transporte/i)).toHaveValue('proxy');
+    });
+
+    fireEvent.change(screen.getByLabelText(/Transporte/i), { target: { value: 'tun' } });
+
+    await waitFor(() => {
+      expect(api.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ transport: 'tun' }),
+      );
+      expect(screen.getByLabelText(/Transporte/i)).toHaveValue('tun');
+    });
+
+    fireEvent.click(screen.getByRole('tab', { name: /WireGuard/i }));
+
+    await waitFor(() => {
+      expect(api.saveSettings).toHaveBeenCalledWith(
+        expect.objectContaining({ mode: 'wireGuard', transport: 'tun' }),
+      );
+      expect(screen.getByRole('tab', { name: /WireGuard/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+    });
+  });
 });

@@ -131,8 +131,8 @@ export function StatusPanel({
           disabled={busy || state.status === 'connected'}
           onChange={(e) => onTransportChange(e.target.value as TransportMode)}
         >
-          <option value="proxy">Proxy Leve (sem Admin, 0 impacto em jogos)</option>
-          <option value="tun">TUN Completo (TCP+UDP, pede Admin)</option>
+          <option value="proxy">Proxy Leve (sem Admin)</option>
+          <option value="tun">TUN Completo (TCP+UDP, Admin)</option>
         </select>
       </div>
 

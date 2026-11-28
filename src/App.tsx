@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { FileKey2, Power, RefreshCw } from 'lucide-react';
 import { tauriApi, type TunnelApi } from './api';
 import { ModeTabs } from './components/ModeTabs';
@@ -28,11 +28,17 @@ interface AppProps {
 
 export default function App({ api = tauriApi }: AppProps) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
+  const settingsRef = useRef<AppSettings>(DEFAULT_SETTINGS);
   const [tunnelState, setTunnelState] = useState<TunnelState>({ status: 'disconnected' });
   const [installations, setInstallations] = useState<DiscordInstallation[]>([]);
   const [modalOpen, setModalOpen] = useState(false);
   const [modalError, setModalError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  function applySettings(next: AppSettings) {
+    settingsRef.current = next;
+    setSettings(next);
+  }
 
   useEffect(() => {
     let active = true;
@@ -46,7 +52,7 @@ export default function App({ api = tauriApi }: AppProps) {
           api.detectDiscord(),
         ]);
         if (!active) return;
-        setSettings(loadedSettings);
+        applySettings(loadedSettings);
         setTunnelState(currentState);
         setInstallations(detected);
         unlisten = await api.onStateChanged((next) => {
@@ -67,14 +73,11 @@ export default function App({ api = tauriApi }: AppProps) {
   }, [api]);
 
   async function updateSettings(patch: Partial<AppSettings>) {
-    let nextSnapshot: AppSettings = settings;
-    setSettings((prev) => {
-      nextSnapshot = { ...prev, ...patch };
-      return nextSnapshot;
-    });
+    const next: AppSettings = { ...settingsRef.current, ...patch };
+    applySettings(next);
     try {
-      const saved = await api.saveSettings(nextSnapshot);
-      setSettings(saved);
+      const saved = await api.saveSettings(next);
+      applySettings(saved);
     } catch (err) {
       setTunnelState({ status: 'error', message: String(err) });
     }
@@ -120,8 +123,8 @@ export default function App({ api = tauriApi }: AppProps) {
   }
 
   async function handleCountryChange(country: string) {
-    setSettings((prev) => ({ ...prev, country }));
-    if (tunnelState.status === 'connected' && settings.mode === 'quick') {
+    if (tunnelState.status === 'connected' && settingsRef.current.mode === 'quick') {
+      applySettings({ ...settingsRef.current, country });
       setBusy(true);
       try {
         const result = await api.switchCountry(country);
@@ -158,7 +161,7 @@ export default function App({ api = tauriApi }: AppProps) {
       const path = await api.pickWireguardFile();
       if (!path) return;
       const saved = await api.importWireguardFile(path);
-      setSettings(saved);
+      applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setModalOpen(false);
     } catch (err) {
@@ -170,7 +173,7 @@ export default function App({ api = tauriApi }: AppProps) {
     setModalError(null);
     try {
       const saved = await api.importWireguardConf(raw, label);
-      setSettings(saved);
+      applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setModalOpen(false);
     } catch (err) {
