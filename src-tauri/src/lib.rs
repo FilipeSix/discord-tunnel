@@ -1,7 +1,9 @@
 pub mod autostart;
+pub mod diagnostics;
 pub mod discord;
 pub mod dpapi;
 pub mod job_object;
+pub mod quality;
 pub mod settings;
 pub mod singbox_config;
 pub mod tun_helper;
@@ -11,6 +13,7 @@ pub mod wireguard;
 
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem};
@@ -23,6 +26,7 @@ use discord::{detect_installations, restart_discord, DiscordInstallation};
 use dpapi::protect_secret;
 use settings::{
     load_settings, save_settings as persist_settings, AppSettings, TransportMode, TunnelMode,
+    WireGuardProfile,
 };
 use tunnel::{
     cleanup_stale_runtime_files, find_singbox_binary, QuickServerSummary, TunnelManager,
@@ -46,6 +50,15 @@ pub struct PublicAppSettings {
     pub auto_reconnect: bool,
     pub start_with_windows: bool,
     pub auto_connect_on_start: bool,
+    pub wireguard_profiles: Vec<PublicWireGuardProfile>,
+    pub selected_wireguard_profile_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicWireGuardProfile {
+    pub id: String,
+    pub label: String,
 }
 
 impl From<&AppSettings> for PublicAppSettings {
@@ -64,6 +77,15 @@ impl From<&AppSettings> for PublicAppSettings {
             auto_reconnect: s.auto_reconnect,
             start_with_windows: s.start_with_windows,
             auto_connect_on_start: s.auto_connect_on_start,
+            wireguard_profiles: s
+                .wireguard_profiles
+                .iter()
+                .map(|p| PublicWireGuardProfile {
+                    id: p.id.clone(),
+                    label: p.label.clone(),
+                })
+                .collect(),
+            selected_wireguard_profile_id: s.selected_wireguard_profile_id.clone(),
         }
     }
 }
@@ -86,6 +108,9 @@ pub struct AppState {
     pub settings_path: PathBuf,
     pub runtime_dir: PathBuf,
     pub binaries_dir: PathBuf,
+    pub profile_probe: TunnelManager,
+    pub discord_proxy_applied: AtomicBool,
+    pub discord_restart_lock: tokio::sync::Mutex<()>,
 }
 
 pub fn normalize_country_code(raw: &str) -> Result<String, String> {
@@ -102,23 +127,49 @@ pub fn validate_and_apply_wireguard_import(
     raw: &str,
     label: &str,
 ) -> Result<AppSettings, String> {
+    if raw.len() > MAX_WIREGUARD_FILE_BYTES as usize {
+        return Err("Configuração WireGuard muito grande (máximo 256 KB).".into());
+    }
+    if label.chars().count() > 120 {
+        return Err("O nome do perfil deve ter até 120 caracteres.".into());
+    }
     parse_wireguard_conf(raw).map_err(|e| e.to_string())?;
     let protected = protect_secret(raw)?;
     let mut updated = current.clone();
     updated.mode = TunnelMode::WireGuard;
-    updated.wireguard_conf_raw = Some(protected);
+    updated.wireguard_conf_raw = Some(protected.clone());
     let trimmed_label = label.trim();
     updated.wireguard_label = Some(if trimmed_label.is_empty() {
         "wireguard.conf".to_string()
     } else {
         trimmed_label.to_string()
     });
+    let label = updated.wireguard_label.clone().unwrap();
+    if let Some(profile) = updated
+        .wireguard_profiles
+        .iter_mut()
+        .find(|p| p.label == label)
+    {
+        profile.encrypted_conf = protected;
+        updated.selected_wireguard_profile_id = Some(profile.id.clone());
+    } else {
+        if updated.wireguard_profiles.len() >= 20 {
+            return Err(
+                "Limite de 20 perfis atingido. Remova um perfil antes de importar outro.".into(),
+            );
+        }
+        let id = tunnel::random_hex_token(8)?;
+        updated.wireguard_profiles.push(WireGuardProfile {
+            id: id.clone(),
+            label,
+            encrypted_conf: protected,
+        });
+        updated.selected_wireguard_profile_id = Some(id);
+    }
     Ok(updated)
 }
 
-pub fn pick_primary_discord(
-    installations: &[DiscordInstallation],
-) -> Option<&DiscordInstallation> {
+pub fn pick_primary_discord(installations: &[DiscordInstallation]) -> Option<&DiscordInstallation> {
     installations
         .iter()
         .find(|i| i.running)
@@ -243,11 +294,11 @@ fn save_settings(
 ) -> Result<PublicAppSettings, String> {
     let country = normalize_country_code(&settings.country)?;
 
-    let mut next = state
+    let mut guard = state
         .settings
         .lock()
-        .map_err(|_| "Erro interno ao ler configurações.".to_string())?
-        .clone();
+        .map_err(|_| "Erro interno ao ler configurações.".to_string())?;
+    let mut next = guard.clone();
 
     let prev_autostart = next.start_with_windows;
     next.mode = settings.mode;
@@ -264,34 +315,38 @@ fn save_settings(
         set_windows_autostart(next.start_with_windows, &exe)?;
     }
 
-    persist_settings(&state.settings_path, &next)
-        .map_err(|e| format!("Falha ao salvar configurações: {e}"))?;
-    let mut guard = state
-        .settings
-        .lock()
-        .map_err(|_| "Erro interno ao atualizar configurações.".to_string())?;
+    if let Err(err) = persist_settings(&state.settings_path, &next) {
+        if next.start_with_windows != prev_autostart {
+            if let Ok(exe) = std::env::current_exe() {
+                let _ = set_windows_autostart(prev_autostart, &exe);
+            }
+        }
+        return Err(format!("Falha ao salvar configurações: {err}"));
+    }
+    state.tunnel.set_auto_reconnect(next.auto_reconnect);
     *guard = next.clone();
     Ok(PublicAppSettings::from(&next))
 }
 
 #[tauri::command]
-fn import_wireguard_conf(
+async fn import_wireguard_conf(
     state: State<'_, AppState>,
     raw: String,
     label: String,
 ) -> Result<PublicAppSettings, String> {
-    let current = state
-        .settings
-        .lock()
-        .map_err(|_| "Erro interno ao ler configurações.".to_string())?
-        .clone();
-    let updated = validate_and_apply_wireguard_import(&current, &raw, &label)?;
-    persist_settings(&state.settings_path, &updated)
-        .map_err(|e| format!("Falha ao salvar configuração WireGuard: {e}"))?;
+    if matches!(
+        state.tunnel.state().await,
+        TunnelState::Connected { .. } | TunnelState::Connecting { .. }
+    ) {
+        return Err("Desconecte antes de importar um perfil WireGuard.".into());
+    }
     let mut guard = state
         .settings
         .lock()
-        .map_err(|_| "Erro interno ao atualizar configurações.".to_string())?;
+        .map_err(|_| "Erro interno ao ler configurações.".to_string())?;
+    let updated = validate_and_apply_wireguard_import(&guard, &raw, &label)?;
+    persist_settings(&state.settings_path, &updated)
+        .map_err(|e| format!("Falha ao salvar configuração WireGuard: {e}"))?;
     *guard = updated.clone();
     Ok(PublicAppSettings::from(&updated))
 }
@@ -323,7 +378,7 @@ async fn pick_and_import_wireguard_file(
         .and_then(|n| n.to_str())
         .unwrap_or("wireguard.conf")
         .to_string();
-    let saved = import_wireguard_conf(state, raw, label)?;
+    let saved = import_wireguard_conf(state, raw, label).await?;
     Ok(Some(saved))
 }
 
@@ -353,16 +408,25 @@ async fn perform_connect(
         .await?;
 
     if settings.auto_restart_discord {
+        let _restart = state.discord_restart_lock.lock().await;
+        let current = state.tunnel.state().await;
+        if current != connected {
+            return Ok(current);
+        }
         if let TunnelState::Connected { proxy_port, .. } = &connected {
             let port = *proxy_port;
+            state
+                .discord_proxy_applied
+                .store(port.is_some(), Ordering::SeqCst);
             let restart_res =
-                tokio::task::spawn_blocking(move || restart_active_discords(port, false))
-                    .await
-                    .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?;
-
-            if let Err(err) = restart_res {
-                emit_state(app, &TunnelState::Error { message: err.clone() });
-                return Err(err);
+                tokio::task::spawn_blocking(move || restart_active_discords(port, false)).await;
+            let warning = match restart_res {
+                Ok(Ok(())) => None,
+                Ok(Err(err)) => Some(err),
+                Err(err) => Some(format!("Falha ao reiniciar Discord: {err}")),
+            };
+            if let Some(warning) = warning {
+                let _ = app.emit("app-warning", format!("O túnel está conectado. {warning}"));
             }
         }
     }
@@ -381,7 +445,10 @@ async fn perform_disconnect(app: &AppHandle, state: &AppState) -> TunnelState {
     let next = state.tunnel.disconnect().await;
     emit_state(app, &next);
 
-    if should_restore_discord_on_disconnect(&prev, auto_restart) {
+    let _restart = state.discord_restart_lock.lock().await;
+    if state.discord_proxy_applied.swap(false, Ordering::SeqCst)
+        || should_restore_discord_on_disconnect(&prev, auto_restart)
+    {
         let _ = tokio::task::spawn_blocking(|| restart_active_discords(None, false)).await;
     }
 
@@ -395,7 +462,13 @@ async fn connect(
     rotate_server: Option<bool>,
     preferred_hostname: Option<String>,
 ) -> Result<TunnelState, String> {
-    perform_connect(&app, &state, rotate_server.unwrap_or(false), preferred_hostname).await
+    perform_connect(
+        &app,
+        &state,
+        rotate_server.unwrap_or(false),
+        preferred_hostname,
+    )
+    .await
 }
 
 #[tauri::command]
@@ -447,7 +520,127 @@ async fn list_quick_servers(
 
 #[tauri::command]
 async fn get_logs(state: State<'_, AppState>) -> Result<Vec<String>, String> {
-    Ok(state.tunnel.recent_logs(120).await)
+    Ok(state.tunnel.diagnostic_lines().await)
+}
+
+#[tauri::command]
+async fn get_health(state: State<'_, AppState>) -> Result<diagnostics::HealthSnapshot, String> {
+    Ok(state.tunnel.health().await)
+}
+
+pub fn select_profile(settings: &mut AppSettings, id: &str) -> Result<(), String> {
+    let profile = settings
+        .wireguard_profiles
+        .iter()
+        .find(|p| p.id == id)
+        .ok_or("Perfil WireGuard não encontrado.")?;
+    settings.wireguard_conf_raw = Some(profile.encrypted_conf.clone());
+    settings.wireguard_label = Some(profile.label.clone());
+    settings.selected_wireguard_profile_id = Some(profile.id.clone());
+    settings.mode = TunnelMode::WireGuard;
+    Ok(())
+}
+
+#[tauri::command]
+async fn select_wireguard_profile(
+    state: State<'_, AppState>,
+    id: String,
+    remove: Option<bool>,
+) -> Result<PublicAppSettings, String> {
+    if matches!(
+        state.tunnel.state().await,
+        TunnelState::Connected { .. } | TunnelState::Connecting { .. }
+    ) {
+        return Err("Desconecte o túnel antes de alterar os perfis WireGuard.".into());
+    }
+    let mut guard = state.settings.lock().map_err(|_| "Erro ao ler perfis.")?;
+    let mut next = guard.clone();
+    if remove.unwrap_or(false) {
+        if !next.wireguard_profiles.iter().any(|p| p.id == id) {
+            return Err("Perfil não encontrado.".into());
+        }
+        next.wireguard_profiles.retain(|p| p.id != id);
+        if next.selected_wireguard_profile_id.as_deref() == Some(&id) {
+            if let Some(first) = next.wireguard_profiles.first() {
+                let first_id = first.id.clone();
+                select_profile(&mut next, &first_id)?;
+            } else {
+                next.selected_wireguard_profile_id = None;
+                next.wireguard_conf_raw = None;
+                next.wireguard_label = None;
+            }
+        }
+    } else {
+        select_profile(&mut next, &id)?;
+    }
+    persist_settings(&state.settings_path, &next)
+        .map_err(|e| format!("Falha ao salvar perfis: {e}"))?;
+    *guard = next.clone();
+    Ok(PublicAppSettings::from(&next))
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProfileTestResult {
+    pub profile_id: String,
+    pub latency_ms: Option<u64>,
+    pub country: Option<String>,
+    pub error: Option<String>,
+}
+
+#[tauri::command]
+async fn test_wireguard_profile(
+    state: State<'_, AppState>,
+    id: String,
+) -> Result<ProfileTestResult, String> {
+    let mut settings = state
+        .settings
+        .lock()
+        .map_err(|_| "Erro ao ler perfis.")?
+        .clone();
+    select_profile(&mut settings, &id)?;
+    settings.transport = TransportMode::Proxy;
+    settings.auto_reconnect = false;
+    settings.auto_restart_discord = false;
+    let rt = state.runtime_dir.join("profile-probe");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(40),
+        state
+            .profile_probe
+            .connect(&settings, &state.binaries_dir, &rt, false, None, |_| {}),
+    )
+    .await;
+    state.profile_probe.disconnect().await;
+    Ok(match result {
+        Ok(Ok(TunnelState::Connected {
+            latency_ms,
+            country,
+            ..
+        })) => ProfileTestResult {
+            profile_id: id,
+            latency_ms: Some(latency_ms),
+            country: Some(country),
+            error: None,
+        },
+        Ok(Err(error)) => ProfileTestResult {
+            profile_id: id,
+            latency_ms: None,
+            country: None,
+            error: Some(diagnostics::sanitize_logs(vec![error]).join("\n")),
+        },
+        _ => ProfileTestResult {
+            profile_id: id,
+            latency_ms: None,
+            country: None,
+            error: Some("Tempo esgotado ao testar perfil (40 s).".into()),
+        },
+    })
+}
+
+#[tauri::command]
+async fn cancel_profile_test(state: State<'_, AppState>) -> Result<(), String> {
+    state.profile_probe.disconnect().await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -457,11 +650,15 @@ fn detect_discord() -> Vec<DiscordInstallation> {
 
 #[tauri::command]
 async fn restart_discord_now(state: State<'_, AppState>) -> Result<(), String> {
+    let _restart = state.discord_restart_lock.lock().await;
     let current = state.tunnel.state().await;
     let proxy_port = match current {
         TunnelState::Connected { proxy_port, .. } => proxy_port,
         _ => None,
     };
+    state
+        .discord_proxy_applied
+        .store(proxy_port.is_some(), Ordering::SeqCst);
     tokio::task::spawn_blocking(move || restart_active_discords(proxy_port, true))
         .await
         .map_err(|e| format!("Falha interna ao reiniciar Discord: {e}"))?
@@ -489,6 +686,7 @@ pub fn run() {
             let settings_path = app_data.join("settings.json");
             let runtime_dir = app_data.join("runtime");
             cleanup_stale_runtime_files(&runtime_dir);
+            cleanup_stale_runtime_files(&runtime_dir.join("profile-probe"));
             let binaries_dir = resolve_binaries_dir(app.handle());
             let mut initial_settings = load_settings(&settings_path);
             initial_settings.start_with_windows = is_windows_autostart_enabled();
@@ -506,8 +704,27 @@ pub fn run() {
             let should_auto_connect = initial_settings.auto_connect_on_start
                 && initial_settings.transport == TransportMode::Proxy;
 
+            if initial_settings.wireguard_profiles.is_empty() {
+                if let Some(raw) = initial_settings.wireguard_conf_raw.clone() {
+                    let id = tunnel::random_hex_token(8)?;
+                    initial_settings.wireguard_profiles.push(WireGuardProfile {
+                        id: id.clone(),
+                        label: initial_settings
+                            .wireguard_label
+                            .clone()
+                            .unwrap_or("wireguard.conf".into()),
+                        encrypted_conf: raw,
+                    });
+                    initial_settings.selected_wireguard_profile_id = Some(id);
+                    persist_settings(&settings_path, &initial_settings)?;
+                }
+            }
+
             app.manage(AppState {
-                tunnel: TunnelManager::new(),
+                tunnel: TunnelManager::with_history_path(app_data.join("server-history.json")),
+                profile_probe: TunnelManager::new(),
+                discord_proxy_applied: AtomicBool::new(false),
+                discord_restart_lock: tokio::sync::Mutex::new(()),
                 settings: Mutex::new(initial_settings),
                 settings_path,
                 runtime_dir,
@@ -563,7 +780,9 @@ pub fn run() {
                             .map(|s| s.auto_restart_discord)
                             .unwrap_or(true);
                         state.tunnel.disconnect_blocking();
-                        if should_restore_discord_on_disconnect(&prev, auto_restart) {
+                        if state.discord_proxy_applied.swap(false, Ordering::SeqCst)
+                            || should_restore_discord_on_disconnect(&prev, auto_restart)
+                        {
                             let _ = restart_active_discords(None, false);
                         }
                         app.exit(0);
@@ -605,6 +824,10 @@ pub fn run() {
             switch_country,
             list_quick_servers,
             get_logs,
+            get_health,
+            select_wireguard_profile,
+            test_wireguard_profile,
+            cancel_profile_test,
             detect_discord,
             restart_discord_now,
         ])
@@ -614,6 +837,9 @@ pub fn run() {
             if let tauri::RunEvent::Exit = event {
                 let state = app_handle.state::<AppState>();
                 state.tunnel.disconnect_blocking();
+                if state.discord_proxy_applied.swap(false, Ordering::SeqCst) {
+                    let _ = restart_active_discords(None, false);
+                }
             }
         });
 }
@@ -622,6 +848,29 @@ pub fn run() {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn multiple_profiles_can_be_selected_without_exposing_their_secrets() {
+        let conf = "[Interface]\nPrivateKey = TEST_PRIVATE_KEY=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 198.51.100.10:51820\n";
+        let first =
+            validate_and_apply_wireguard_import(&AppSettings::default(), conf, "US A").unwrap();
+        let mut second = validate_and_apply_wireguard_import(&first, conf, "US B").unwrap();
+        assert_eq!(second.wireguard_profiles.len(), 2);
+        let first_id = second.wireguard_profiles[0].id.clone();
+        select_profile(&mut second, &first_id).unwrap();
+        assert_eq!(second.wireguard_label.as_deref(), Some("US A"));
+        assert!(select_profile(&mut second, "missing").is_err());
+        let json = serde_json::to_string(&PublicAppSettings::from(&second)).unwrap();
+        assert!(!json.contains("TEST_PRIVATE_KEY"));
+        assert!(!json.contains("dpapi:"));
+        assert!(json.contains("US A"));
+        let same_label = validate_and_apply_wireguard_import(&second, conf, "US A").unwrap();
+        assert_eq!(same_label.wireguard_profiles.len(), 2);
+        assert_eq!(
+            same_label.selected_wireguard_profile_id.as_deref(),
+            Some(first_id.as_str())
+        );
+    }
 
     #[test]
     fn wireguard_import_validates_encrypts_with_dpapi_and_redacts_public_dto() {
@@ -732,7 +981,10 @@ mod tests {
             proxy_port: None,
         };
         assert!(should_restore_discord_on_disconnect(&connected_proxy, true));
-        assert!(!should_restore_discord_on_disconnect(&connected_proxy, false));
+        assert!(!should_restore_discord_on_disconnect(
+            &connected_proxy,
+            false
+        ));
         assert!(!should_restore_discord_on_disconnect(&connected_tun, true));
         assert!(!should_restore_discord_on_disconnect(
             &TunnelState::Disconnected,

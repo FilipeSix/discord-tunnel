@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Write};
@@ -7,6 +8,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -17,12 +19,14 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
+use crate::diagnostics::{sanitize_logs, HealthSnapshot};
 use crate::dpapi::unprotect_secret;
 use crate::job_object::KillOnCloseJob;
+use crate::quality::{now_secs, ServerHistory};
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
 use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
 use crate::tun_helper::{elevated_runtime_dir, TunEndpointPayload, TunHelperRequest};
-use crate::vpngate::{is_public_unicast_ip, parse_vpngate_csv, rank_servers, VpnGateServer};
+use crate::vpngate::{is_public_unicast_ip, parse_vpngate_csv, VpnGateServer};
 use crate::wireguard::parse_wireguard_conf;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -66,6 +70,9 @@ pub struct QuickServerSummary {
     pub speed_mbps: u64,
     pub ping_ms: u32,
     pub protocol: String,
+    pub measured_latency_ms: Option<u64>,
+    pub successful_connections: u32,
+    pub cooling_down: bool,
 }
 
 impl From<&VpnGateServer> for QuickServerSummary {
@@ -78,6 +85,9 @@ impl From<&VpnGateServer> for QuickServerSummary {
             speed_mbps: s.speed_bps / 1_000_000,
             ping_ms: s.ping_ms,
             protocol: s.openvpn.network.to_ascii_uppercase(),
+            measured_latency_ms: None,
+            successful_connections: 0,
+            cooling_down: false,
         }
     }
 }
@@ -120,7 +130,9 @@ pub fn classify_exit_ip_response(json_body: &str) -> Result<IpCheckResult, ExitI
         .to_ascii_uppercase();
 
     let parsed_ip: IpAddr = ip.parse().map_err(|_| {
-        ExitIpError::InvalidResponse("IP de saída retornado pelo verificador é inválido.".to_string())
+        ExitIpError::InvalidResponse(
+            "IP de saída retornado pelo verificador é inválido.".to_string(),
+        )
     })?;
     if !is_public_unicast_ip(parsed_ip) {
         return Err(ExitIpError::InvalidResponse(
@@ -187,9 +199,8 @@ pub fn cleanup_stale_runtime_files(runtime_dir: &Path) {
         let path = entry.path();
         if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
             let is_stale_config = name.starts_with("config-") && name.ends_with(".json");
-            let is_legacy_script =
-                (name.starts_with("tun-runner-") && name.ends_with(".ps1"))
-                    || (name.starts_with("tun-stop-") && name.ends_with(".flag"));
+            let is_legacy_script = (name.starts_with("tun-runner-") && name.ends_with(".ps1"))
+                || (name.starts_with("tun-stop-") && name.ends_with(".flag"));
             if is_stale_config || is_legacy_script {
                 let _ = std::fs::remove_file(path);
             }
@@ -240,7 +251,10 @@ pub fn find_singbox_binary(binaries_dir: &Path) -> Result<PathBuf, String> {
 }
 
 fn to_wide_null(s: &str) -> Vec<u16> {
-    OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
+    OsStr::new(s)
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
 }
 
 struct OwnedWinHandle(HANDLE);
@@ -286,6 +300,18 @@ enum ActiveProcess {
     },
 }
 
+impl Drop for ActiveProcess {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+#[derive(Clone)]
+struct HealthProbe {
+    port: u16,
+    auth: Option<(String, String)>,
+}
+
 impl ActiveProcess {
     fn terminate(&mut self) {
         match self {
@@ -325,9 +351,15 @@ impl ActiveProcess {
 struct TunnelInner {
     state: TunnelState,
     active: Option<ActiveProcess>,
+    proxy_port: Option<u16>,
     cached_vpngate: Option<(Instant, Vec<VpnGateServer>)>,
     tried_hosts: Vec<String>,
     last_log_path: Option<PathBuf>,
+    history: ServerHistory,
+    measured: HashMap<String, (Instant, u64)>,
+    health_probe: Option<HealthProbe>,
+    health: HealthSnapshot,
+    events: Vec<String>,
 }
 
 #[derive(Clone)]
@@ -335,6 +367,9 @@ pub struct TunnelManager {
     inner: Arc<Mutex<TunnelInner>>,
     op_lock: Arc<Mutex<()>>,
     generation: Arc<AtomicU64>,
+    auto_reconnect: Arc<AtomicBool>,
+    history_path: Option<PathBuf>,
+    health_interval: Duration,
 }
 
 impl Default for TunnelManager {
@@ -407,27 +442,107 @@ fn cleanup_old_logs(runtime_dir: &Path, keep: &Path) {
 
 impl TunnelManager {
     pub fn new() -> Self {
+        Self::from_history(None)
+    }
+
+    pub fn with_history_path(path: PathBuf) -> Self {
+        Self::from_history(Some(path))
+    }
+
+    fn from_history(history_path: Option<PathBuf>) -> Self {
+        let history = history_path
+            .as_deref()
+            .map(ServerHistory::load)
+            .unwrap_or_default();
         Self {
             inner: Arc::new(Mutex::new(TunnelInner {
                 state: TunnelState::Disconnected,
                 active: None,
+                proxy_port: None,
                 cached_vpngate: None,
                 tried_hosts: Vec::new(),
                 last_log_path: None,
+                history,
+                measured: HashMap::new(),
+                health_probe: None,
+                health: HealthSnapshot::default(),
+                events: Vec::new(),
             })),
             op_lock: Arc::new(Mutex::new(())),
             generation: Arc::new(AtomicU64::new(0)),
+            auto_reconnect: Arc::new(AtomicBool::new(true)),
+            history_path,
+            health_interval: Duration::from_secs(30),
         }
+    }
+
+    pub fn set_auto_reconnect(&self, enabled: bool) {
+        self.auto_reconnect.store(enabled, Ordering::SeqCst);
+    }
+
+    pub fn cancel_pending(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    async fn cancelled(&self, gen: u64) {
+        while self.generation.load(Ordering::SeqCst) == gen {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    async fn record_quality(&self, host: &str, latency: Option<u64>) {
+        let mut guard = self.inner.lock().await;
+        guard.history.record(host, latency, now_secs());
+        if let Some(path) = &self.history_path {
+            if guard.history.save(path).is_err() {
+                guard
+                    .events
+                    .push("Não foi possível salvar o histórico local de servidores.".into());
+            }
+        }
+    }
+
+    pub async fn health(&self) -> HealthSnapshot {
+        self.inner.lock().await.health.clone()
+    }
+
+    pub async fn diagnostic_lines(&self) -> Vec<String> {
+        let guard = self.inner.lock().await;
+        let mut lines = vec![
+            format!("Discord Tunnel {}", env!("CARGO_PKG_VERSION")),
+            format!("Conexão: {}", guard.health.message),
+        ];
+        lines.extend(guard.events.clone());
+        drop(guard);
+        lines.extend(self.recent_logs(120).await);
+        sanitize_logs(lines)
     }
 
     pub async fn state(&self) -> TunnelState {
         self.inner.lock().await.state.clone()
     }
 
+    async fn connection_port(&self, transport: TransportMode) -> Result<u16, String> {
+        let mut guard = self.inner.lock().await;
+        if transport == TransportMode::Proxy {
+            // Discord keeps its --proxy-server argument across automatic reconnects.
+            // Keep the local endpoint stable until the user explicitly disconnects.
+            if let Some(port) = guard.proxy_port {
+                return Ok(port);
+            }
+        }
+        let port =
+            pick_free_loopback_port().map_err(|e| format!("Falha ao alocar porta local: {e}"))?;
+        if transport == TransportMode::Proxy {
+            guard.proxy_port = Some(port);
+        }
+        Ok(port)
+    }
+
     pub async fn recent_logs(&self, max_lines: usize) -> Vec<String> {
         let log_path = self.inner.lock().await.last_log_path.clone();
         match log_path {
-            Some(path) => read_tail_lines(&path, max_lines),
+            Some(path) => sanitize_logs(read_tail_lines(&path, max_lines)),
             None => Vec::new(),
         }
     }
@@ -437,8 +552,28 @@ impl TunnelManager {
         preferred_country: &str,
     ) -> Result<Vec<QuickServerSummary>, String> {
         let servers = self.get_vpngate_servers().await?;
-        let ranked = rank_servers(&servers, preferred_country);
-        Ok(ranked.iter().take(12).map(QuickServerSummary::from).collect())
+        let ranked = self.prepare_candidates(&servers, preferred_country).await;
+        let guard = self.inner.lock().await;
+        Ok(ranked
+            .iter()
+            .take(16)
+            .map(|s| {
+                let mut summary = QuickServerSummary::from(s);
+                summary.measured_latency_ms = guard
+                    .measured
+                    .get(&s.hostname)
+                    .filter(|(at, _)| at.elapsed() < VPNGATE_CACHE_TTL)
+                    .map(|(_, ms)| *ms);
+                summary.successful_connections = guard
+                    .history
+                    .servers
+                    .get(&s.hostname)
+                    .map(|r| r.successes)
+                    .unwrap_or(0);
+                summary.cooling_down = guard.history.cooling_down(&s.hostname, now_secs());
+                summary
+            })
+            .collect())
     }
 
     pub async fn disconnect(&self) -> TunnelState {
@@ -447,6 +582,9 @@ impl TunnelManager {
         let active = {
             let mut guard = self.inner.lock().await;
             guard.state = TunnelState::Disconnected;
+            guard.proxy_port = None;
+            guard.health_probe = None;
+            guard.health = HealthSnapshot::default();
             guard.active.take()
         };
         if let Some(mut proc) = active {
@@ -462,6 +600,9 @@ impl TunnelManager {
             active.terminate();
         }
         guard.state = TunnelState::Disconnected;
+        guard.proxy_port = None;
+        guard.health_probe = None;
+        guard.health = HealthSnapshot::default();
     }
 
     async fn set_state(
@@ -469,8 +610,83 @@ impl TunnelManager {
         state: TunnelState,
         on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) {
-        self.inner.lock().await.state = state.clone();
+        let mut guard = self.inner.lock().await;
+        let description = match &state {
+            TunnelState::Disconnected => "Desconectado".to_string(),
+            TunnelState::Connecting { step } => step.clone(),
+            TunnelState::Connected {
+                country,
+                server_name,
+                ..
+            } => format!("Conectado: {server_name} ({country})"),
+            TunnelState::Error { message } => message.clone(),
+        };
+        guard.events.push(format!("[{}] {description}", now_secs()));
+        if guard.events.len() > 100 {
+            guard.events.remove(0);
+        }
+        guard.state = state.clone();
+        drop(guard);
         on_state(state);
+    }
+
+    async fn prepare_candidates(
+        &self,
+        servers: &[VpnGateServer],
+        country: &str,
+    ) -> Vec<VpnGateServer> {
+        let now = now_secs();
+        let (history, mut measured) = {
+            let guard = self.inner.lock().await;
+            (
+                guard.history.clone(),
+                guard
+                    .measured
+                    .iter()
+                    .filter(|(_, (at, _))| at.elapsed() < VPNGATE_CACHE_TTL)
+                    .map(|(host, (_, ms))| (host.clone(), *ms))
+                    .collect::<HashMap<_, _>>(),
+            )
+        };
+        let preliminary = history.rank(servers, country, &measured, now);
+        let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
+        let mut tasks = tokio::task::JoinSet::new();
+        for server in preliminary.iter().take(16) {
+            if measured.contains_key(&server.hostname) {
+                continue;
+            }
+            let server = server.clone();
+            let limit = Arc::clone(&semaphore);
+            tasks.spawn(async move {
+                let _permit = limit.acquire_owned().await.ok()?;
+                // A UDP OpenVPN port cannot be tested by opening a TCP socket.
+                // TCP/443 is only a latency hint; an unanswered probe never excludes a UDP server.
+                let port = if server.openvpn.network == "tcp" {
+                    server.openvpn.server_port
+                } else {
+                    443
+                };
+                let ms = tokio::time::timeout(
+                    Duration::from_millis(2200),
+                    measure_tcp_ping_ms(&server.openvpn.server, port),
+                )
+                .await
+                .ok()
+                .flatten()?;
+                Some((server.hostname, ms))
+            });
+        }
+        while let Some(Ok(result)) = tasks.join_next().await {
+            if let Some((host, ms)) = result {
+                measured.insert(host.clone(), ms);
+                self.inner
+                    .lock()
+                    .await
+                    .measured
+                    .insert(host, (Instant::now(), ms));
+            }
+        }
+        history.rank(servers, country, &measured, now)
     }
 
     async fn get_vpngate_servers(&self) -> Result<Vec<VpnGateServer>, String> {
@@ -486,7 +702,7 @@ impl TunnelManager {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(35))
-            .user_agent("discord-tunnel/0.3")
+            .user_agent(concat!("discord-tunnel/", env!("CARGO_PKG_VERSION")))
             .build()
             .map_err(|e| format!("Falha ao preparar cliente HTTP: {e}"))?;
 
@@ -540,6 +756,7 @@ impl TunnelManager {
     where
         F: Fn(TunnelState) + Send + Sync + 'static,
     {
+        self.set_auto_reconnect(settings.auto_reconnect);
         let on_state: Arc<dyn Fn(TunnelState) + Send + Sync> = Arc::new(on_state);
         self.connect_with_callback(
             settings,
@@ -563,14 +780,27 @@ impl TunnelManager {
     ) -> Result<TunnelState, String> {
         let gen = self.generation.fetch_add(1, Ordering::SeqCst) + 1;
         let _op = self.op_lock.lock().await;
+        if self.generation.load(Ordering::SeqCst) != gen {
+            return Err("Conexão cancelada.".into());
+        }
 
         let prev = self.inner.lock().await.active.take();
         if let Some(mut proc) = prev {
             let _ = tokio::task::spawn_blocking(move || proc.terminate()).await;
         }
+        {
+            let mut guard = self.inner.lock().await;
+            guard.health_probe = None;
+            guard.health = HealthSnapshot {
+                message: "Verificando nova conexão...".into(),
+                ..HealthSnapshot::default()
+            };
+        }
 
-        let result = self
-            .connect_locked(
+        let result = tokio::select! {
+            biased;
+            _ = self.cancelled(gen) => Err("Conexão cancelada.".to_string()),
+            result = self.connect_locked(
                 settings,
                 binaries_dir,
                 runtime_dir,
@@ -578,8 +808,8 @@ impl TunnelManager {
                 preferred_hostname.as_deref(),
                 gen,
                 &on_state,
-            )
-            .await;
+            ) => result,
+        };
 
         match result {
             Ok(connected) => {
@@ -617,6 +847,7 @@ impl TunnelManager {
     ) {
         let manager = self.clone();
         tokio::spawn(async move {
+            let mut next_health_check = Instant::now() + manager.health_interval;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if manager.generation.load(Ordering::SeqCst) != gen {
@@ -631,20 +862,148 @@ impl TunnelManager {
                     .as_mut()
                     .map(|p| p.has_exited())
                     .unwrap_or(false);
-                if crashed {
-                    if let Some(mut proc) = guard.active.take() {
-                        proc.terminate();
+                let probe = if !crashed && Instant::now() >= next_health_check {
+                    guard.health_probe.clone()
+                } else {
+                    None
+                };
+                drop(guard);
+                let mut unusable = crashed;
+                let mut known_brazil_exit = false;
+                if let Some(probe) = probe {
+                    next_health_check = Instant::now() + manager.health_interval;
+                    let auth = probe.auth.as_ref().map(|(u, p)| (u.as_str(), p.as_str()));
+                    let result = tokio::select! {
+                        biased;
+                        _ = manager.cancelled(gen) => break,
+                        result = check_exit_ip(probe.port, auth, 1, 6) => result,
+                    };
+                    let brazil_exit =
+                        matches!(&result, Err(detail) if detail.contains("IP do Brasil (BR)"));
+                    known_brazil_exit = brazil_exit;
+                    let discord_responds = if result.is_err() && !brazil_exit {
+                        tokio::select! {
+                            biased;
+                            _ = manager.cancelled(gen) => break,
+                            responds = discord_https_reachable(probe.port, auth) => responds,
+                        }
+                    } else {
+                        false
+                    };
+                    let mut guard = manager.inner.lock().await;
+                    if manager.generation.load(Ordering::SeqCst) != gen {
+                        break;
                     }
-                    if settings.auto_reconnect && settings.transport == TransportMode::Proxy {
-                        let reconnecting = TunnelState::Connecting {
-                            step: "Conexão caiu — reconectando automaticamente...".to_string(),
-                        };
-                        guard.state = reconnecting.clone();
-                        drop(guard);
-                        on_state(reconnecting);
-                        let _ = manager
+                    match result {
+                        Ok(_) => {
+                            guard.health = HealthSnapshot {
+                                status: "healthy".into(),
+                                message:
+                                    "Túnel funcionando; IP de saída verificado fora do Brasil."
+                                        .into(),
+                                checked_at: Some(now_secs()),
+                                consecutive_failures: 0,
+                            };
+                        }
+                        Err(detail) => {
+                            let failures = if brazil_exit {
+                                3
+                            } else if discord_responds {
+                                0
+                            } else {
+                                guard.health.consecutive_failures.saturating_add(1)
+                            };
+                            let message = if discord_responds {
+                                "O site do Discord responde pelo túnel, mas os verificadores de IP falharam. Mantendo a conexão; o país não foi reconfirmado.".into()
+                            } else {
+                                format!("Verificação falhou ({failures}/3). Aguardando confirmação antes de trocar o servidor.")
+                            };
+                            guard.health = HealthSnapshot {
+                                status: "degraded".into(),
+                                message,
+                                checked_at: Some(now_secs()),
+                                consecutive_failures: failures,
+                            };
+                            guard.events.push(format!("[{}] {detail}", now_secs()));
+                            if guard.events.len() > 100 {
+                                guard.events.remove(0);
+                            }
+                            unusable = failures >= 3;
+                        }
+                    }
+                }
+                if !unusable {
+                    continue;
+                }
+                // During a local internet outage, rotating public VPN nodes cannot help.
+                if !crashed
+                    && !known_brazil_exit
+                    && tokio::time::timeout(
+                        Duration::from_secs(2),
+                        TcpStream::connect(("1.1.1.1", 443)),
+                    )
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_none()
+                {
+                    manager.inner.lock().await.health.message = "Sem resposta da rede externa. Aguardando a internet voltar; a VPN não foi trocada.".into();
+                    continue;
+                }
+                let mut guard = manager.inner.lock().await;
+                if manager.generation.load(Ordering::SeqCst) != gen {
+                    break;
+                }
+                let active = guard.active.take();
+                guard.health_probe = None;
+                guard.health.status = "degraded".into();
+                guard.health.message =
+                    "O processo do túnel encerrou ou a conexão deixou de responder.".into();
+                let host = match &guard.state {
+                    TunnelState::Connected {
+                        server_name,
+                        mode: TunnelMode::Quick,
+                        ..
+                    } => Some(server_name.clone()),
+                    _ => None,
+                };
+                drop(guard);
+                if let Some(mut process) = active {
+                    let _ = tokio::task::spawn_blocking(move || process.terminate()).await;
+                }
+                if let Some(host) = host {
+                    manager.record_quality(&host, None).await;
+                }
+                if manager.auto_reconnect.load(Ordering::SeqCst)
+                    && settings.transport == TransportMode::Proxy
+                {
+                    let mut recovery_gen = gen;
+                    let mut recovered = false;
+                    for attempt in 0..3 {
+                        if !manager.auto_reconnect.load(Ordering::SeqCst)
+                            || manager.generation.load(Ordering::SeqCst) != recovery_gen
+                        {
+                            break;
+                        }
+                        manager
+                            .set_state(
+                                TunnelState::Connecting {
+                                    step: format!("Recuperando conexão ({}/3)...", attempt + 1),
+                                },
+                                &on_state,
+                            )
+                            .await;
+                        tokio::select! {
+                            biased;
+                            _ = manager.cancelled(recovery_gen) => break,
+                            _ = tokio::time::sleep(Duration::from_secs(1 + attempt * 2)) => {}
+                        }
+                        let mut retry_settings = settings.clone();
+                        retry_settings.auto_reconnect =
+                            manager.auto_reconnect.load(Ordering::SeqCst);
+                        let result = manager
                             .connect_with_callback(
-                                &settings,
+                                &retry_settings,
                                 &binaries_dir,
                                 &runtime_dir,
                                 true,
@@ -652,16 +1011,23 @@ impl TunnelManager {
                                 Arc::clone(&on_state),
                             )
                             .await;
-                    } else {
-                        let err_state = TunnelState::Error {
-                            message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar ou reconecte.".to_string(),
-                        };
-                        guard.state = err_state.clone();
-                        drop(guard);
-                        on_state(err_state);
+                        if result.is_ok() {
+                            recovered = true;
+                            break;
+                        }
+                        let expected = recovery_gen + 1;
+                        if manager.generation.load(Ordering::SeqCst) != expected {
+                            break;
+                        }
+                        recovery_gen = expected;
                     }
-                    break;
+                    if !recovered && manager.generation.load(Ordering::SeqCst) == recovery_gen {
+                        manager.set_state(TunnelState::Error { message: "Não foi possível recuperar a conexão automaticamente. Verifique a internet e tente conectar novamente; os detalhes estão no diagnóstico.".into() }, &on_state).await;
+                    }
+                } else {
+                    manager.set_state(TunnelState::Error { message: "A conexão caiu. Reconecte manualmente; o modo TUN pode solicitar permissão de administrador.".into() }, &on_state).await;
                 }
+                break;
             }
         });
     }
@@ -724,7 +1090,16 @@ impl TunnelManager {
         .await;
 
         let all_servers = self.get_vpngate_servers().await?;
-        let ranked = rank_servers(&all_servers, &settings.country);
+        self.set_state(
+            TunnelState::Connecting {
+                step: "Medindo latência dos candidatos na sua conexão...".into(),
+            },
+            on_state,
+        )
+        .await;
+        let ranked = self
+            .prepare_candidates(&all_servers, &settings.country)
+            .await;
 
         let skipped: Vec<String> = {
             let mut guard = self.inner.lock().await;
@@ -771,8 +1146,7 @@ impl TunnelManager {
             )
             .await;
 
-            let port = pick_free_loopback_port()
-                .map_err(|e| format!("Falha ao alocar porta local: {e}"))?;
+            let port = self.connection_port(settings.transport).await?;
 
             let launch_res = match settings.transport {
                 TransportMode::Proxy => {
@@ -816,10 +1190,22 @@ impl TunnelManager {
 
             match launch_res {
                 Ok(connected) => {
+                    if let TunnelState::Connected { latency_ms, .. } = &connected {
+                        self.record_quality(&server.hostname, Some(*latency_ms))
+                            .await;
+                    }
                     self.set_state(connected.clone(), on_state).await;
                     return Ok(connected);
                 }
                 Err(err) => {
+                    self.record_quality(&server.hostname, None).await;
+                    let mut guard = self.inner.lock().await;
+                    guard
+                        .events
+                        .push(format!("[{}] {}: {}", now_secs(), server.hostname, err));
+                    if guard.events.len() > 100 {
+                        guard.events.remove(0);
+                    }
                     last_err = err;
                 }
             }
@@ -856,8 +1242,7 @@ impl TunnelManager {
         )
         .await;
 
-        let port = pick_free_loopback_port()
-            .map_err(|e| format!("Falha ao alocar porta local: {e}"))?;
+        let port = self.connection_port(settings.transport).await?;
 
         let connected = match settings.transport {
             TransportMode::Proxy => {
@@ -981,7 +1366,8 @@ impl TunnelManager {
             probe: probe.clone(),
         };
 
-        self.inner.lock().await.last_log_path = Some(elevated_runtime_dir().join("singbox-tun.log"));
+        self.inner.lock().await.last_log_path =
+            Some(elevated_runtime_dir().join("singbox-tun.log"));
 
         let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
             .await
@@ -1011,7 +1397,7 @@ impl TunnelManager {
         transport: TransportMode,
         server_name: &str,
         ping_target: (&str, u16),
-        reported_ping_ms: Option<u64>,
+        _reported_ping_ms: Option<u64>,
         gen: u64,
     ) -> Result<TunnelState, String> {
         let mut ready = false;
@@ -1050,7 +1436,6 @@ impl TunnelManager {
                 }
                 let real_latency_ms = measure_tcp_ping_ms(ping_target.0, ping_target.1)
                     .await
-                    .or(reported_ping_ms.filter(|&p| p > 0 && p < 900))
                     .unwrap_or(http_latency_ms);
 
                 let proxy_port = match transport {
@@ -1067,6 +1452,16 @@ impl TunnelManager {
                     proxy_port,
                 };
                 let mut guard = self.inner.lock().await;
+                guard.health_probe = Some(HealthProbe {
+                    port: probe_port,
+                    auth: probe_auth.map(|(u, p)| (u.into(), p.into())),
+                });
+                guard.health = HealthSnapshot {
+                    status: "healthy".into(),
+                    message: "Túnel verificado: acesso HTTPS e IP fora do Brasil.".into(),
+                    checked_at: Some(now_secs()),
+                    consecutive_failures: 0,
+                };
                 if let Some(mut stale) = guard.active.replace(active) {
                     stale.terminate();
                 }
@@ -1231,33 +1626,33 @@ async fn verify_exit_ip_via_socks5(
     socks_port: u16,
     auth: Option<(&str, &str)>,
 ) -> Result<(IpCheckResult, u64), String> {
-    let proxy_url = match auth {
-        Some((user, pass)) => format!("socks5h://{user}:{pass}@127.0.0.1:{socks_port}"),
-        None => format!("socks5h://127.0.0.1:{socks_port}"),
-    };
-    let proxy = reqwest::Proxy::all(&proxy_url)
-        .map_err(|e| format!("Falha ao configurar proxy SOCKS5 local: {e}"))?;
-    let client = reqwest::Client::builder()
-        .proxy(proxy)
-        .connect_timeout(Duration::from_secs(8))
-        .timeout(Duration::from_secs(12))
-        .user_agent("discord-tunnel/0.3")
-        .build()
-        .map_err(|e| format!("Falha ao criar cliente de verificação: {e}"))?;
+    check_exit_ip(socks_port, auth, 2, 8).await
+}
+
+async fn check_exit_ip(
+    socks_port: u16,
+    auth: Option<(&str, &str)>,
+    rounds: usize,
+    timeout_secs: u64,
+) -> Result<(IpCheckResult, u64), String> {
+    let client = socks_client(socks_port, auth, timeout_secs)?;
 
     let endpoints = ["https://ipinfo.io/json", "https://api.country.is/"];
-    let mut last_err = "Sem resposta do servidor de verificação de IP.".to_string();
+    let mut failures = Vec::new();
 
-    for round in 0..3 {
+    for round in 0..rounds {
         if round > 0 {
             tokio::time::sleep(Duration::from_millis(1500)).await;
         }
         for url in endpoints {
             let start = Instant::now();
+            let last_err;
             match client.get(url).send().await {
                 Ok(resp) => {
                     if !resp.status().is_success() {
-                        last_err = format!("Verificador de IP retornou HTTP {}.", resp.status());
+                        let last_err =
+                            format!("Verificador de IP retornou HTTP {}.", resp.status());
+                        failures.push(format!("{url}: {last_err}"));
                         continue;
                     }
                     match read_response_limited(resp, MAX_GEOIP_BYTES).await {
@@ -1273,18 +1668,161 @@ async fn verify_exit_ip_via_socks5(
                     last_err = format!(
                         "O túnel não respondeu ao teste de conexão: {}",
                         format_error_chain(&e)
-                    );
+                    )
                 }
             }
+            failures.push(format!("{url}: {last_err}"));
         }
     }
+    Err(format!("Não foi possível confirmar o IP de saída. O servidor VPN, a rota ou os verificadores podem estar indisponíveis. Tente outro servidor. Diagnóstico: {}", failures.join(" | ")))
+}
 
-    Err(last_err)
+async fn discord_https_reachable(port: u16, auth: Option<(&str, &str)>) -> bool {
+    let Ok(client) = socks_client(port, auth, 4) else {
+        return false;
+    };
+    client
+        .get("https://discord.com")
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+fn socks_client(
+    socks_port: u16,
+    auth: Option<(&str, &str)>,
+    timeout_secs: u64,
+) -> Result<reqwest::Client, String> {
+    let proxy_url = match auth {
+        Some((user, pass)) => format!("socks5h://{user}:{pass}@127.0.0.1:{socks_port}"),
+        None => format!("socks5h://127.0.0.1:{socks_port}"),
+    };
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("Falha ao configurar proxy SOCKS5 local: {e}"))?;
+    reqwest::Client::builder()
+        .proxy(proxy)
+        .connect_timeout(Duration::from_secs(8))
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(concat!("discord-tunnel/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| format!("Falha ao criar cliente de verificação: {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancellation_prevents_a_queued_connect_from_starting_and_ending_in_error() {
+        let manager = TunnelManager::new();
+        let lock = manager.op_lock.lock().await;
+        let queued = manager.clone();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_path_buf();
+        let task = tokio::spawn(async move {
+            queued
+                .connect(&AppSettings::default(), &path, &path, false, None, |_| {})
+                .await
+        });
+        while manager.generation.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+        manager.cancel_pending();
+        drop(lock);
+        assert!(task.await.unwrap().unwrap_err().contains("cancelada"));
+        assert_eq!(manager.disconnect().await, TunnelState::Disconnected);
+        assert_eq!(manager.state().await, TunnelState::Disconnected);
+    }
+
+    #[test]
+    fn dropping_an_active_process_removes_private_runtime_configuration() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config-test.json");
+        std::fs::write(&config, "private runtime data").unwrap();
+        let job = KillOnCloseJob::new().unwrap();
+        let child = Command::new("cmd")
+            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+        let process = ActiveProcess::Direct {
+            child,
+            _job: job,
+            session_files: vec![config.clone()],
+        };
+        drop(process);
+        assert!(!config.exists());
+    }
+
+    #[tokio::test]
+    async fn diagnostics_preserve_errors_from_both_ip_verifiers() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let error = check_exit_ip(port, None, 1, 1).await.unwrap_err();
+        assert!(error.contains("ipinfo.io"));
+        assert!(error.contains("api.country.is"));
+        assert!(error.contains("Não foi possível confirmar"));
+    }
+
+    #[tokio::test]
+    async fn health_monitor_detects_a_dead_tunnel_even_while_the_process_is_alive() {
+        let mut manager = TunnelManager::new();
+        manager.health_interval = Duration::from_millis(1);
+        manager.set_auto_reconnect(false);
+        let job = KillOnCloseJob::new().unwrap();
+        let child = Command::new("powershell")
+            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+        let port = pick_free_loopback_port().unwrap();
+        let gen = manager.generation.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut guard = manager.inner.lock().await;
+            guard.active = Some(ActiveProcess::Direct {
+                child,
+                _job: job,
+                session_files: vec![],
+            });
+            guard.health_probe = Some(HealthProbe { port, auth: None });
+            guard.state = TunnelState::Connected {
+                exit_ip: "198.51.100.4".into(),
+                country: "US".into(),
+                server_name: "test".into(),
+                latency_ms: 40,
+                mode: TunnelMode::Quick,
+                transport: TransportMode::Proxy,
+                proxy_port: Some(port),
+            };
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let settings = AppSettings {
+            auto_reconnect: false,
+            ..AppSettings::default()
+        };
+        manager.spawn_exit_watcher(
+            gen,
+            settings,
+            dir.path().into(),
+            dir.path().into(),
+            Arc::new(|_| {}),
+        );
+        tokio::time::sleep(Duration::from_millis(2500)).await;
+        assert_eq!(manager.health().await.status, "degraded");
+        assert_eq!(manager.health().await.consecutive_failures, 1);
+        assert!(matches!(
+            manager.state().await,
+            TunnelState::Connected { .. }
+        ));
+        manager.disconnect().await;
+        assert_eq!(manager.health().await.status, "idle");
+    }
 
     #[test]
     fn rejects_brazilian_private_and_malformed_exit_ip_and_accepts_foreign_ip() {
@@ -1315,6 +1853,42 @@ mod tests {
         let t2 = random_hex_token(16).unwrap();
         assert_eq!(t1.len(), 32);
         assert_ne!(t1, t2);
+    }
+
+    #[tokio::test]
+    async fn proxy_retries_keep_the_endpoint_already_used_by_discord() {
+        let manager = TunnelManager::new();
+        let port = manager.connection_port(TransportMode::Proxy).await.unwrap();
+        // Model a running sidecar: a retry must reuse its endpoint even while
+        // that port is bound, rather than selecting another available port.
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        assert_eq!(
+            manager.connection_port(TransportMode::Proxy).await.unwrap(),
+            port
+        );
+        // A TUN probe must not replace the Discord proxy endpoint.
+        assert_ne!(
+            manager.connection_port(TransportMode::Tun).await.unwrap(),
+            port
+        );
+        assert_eq!(
+            manager.connection_port(TransportMode::Proxy).await.unwrap(),
+            port
+        );
+        drop(listener);
+    }
+
+    #[tokio::test]
+    async fn explicit_disconnect_starts_a_new_proxy_session() {
+        let manager = TunnelManager::new();
+        let port = manager.connection_port(TransportMode::Proxy).await.unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", port)).unwrap();
+        manager.disconnect().await;
+        assert_ne!(
+            manager.connection_port(TransportMode::Proxy).await.unwrap(),
+            port
+        );
+        drop(listener);
     }
 
     #[test]
@@ -1391,8 +1965,8 @@ mod tests {
                 ca_pem: "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----".to_string(),
                 client_cert_pem: "-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----"
                     .to_string(),
-                client_key_pem:
-                    "-----BEGIN RSA PRIVATE KEY-----\nC\n-----END RSA PRIVATE KEY-----".to_string(),
+                client_key_pem: "-----BEGIN RSA PRIVATE KEY-----\nC\n-----END RSA PRIVATE KEY-----"
+                    .to_string(),
             },
         };
         let ranked = vec![make("ar-1", "AR"), make("us-2", "US"), make("jp-3", "JP")];
@@ -1467,6 +2041,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut settings = AppSettings::default();
         settings.auto_reconnect = false;
+        manager.set_auto_reconnect(false);
         manager.spawn_exit_watcher(
             gen,
             settings,

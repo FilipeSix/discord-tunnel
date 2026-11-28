@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import { FileKey2, List, Power, RefreshCw, Terminal } from 'lucide-react';
+import { ArrowRight, ArrowUpRight, FileKey2, List, LoaderCircle, Power, RefreshCw, ShieldCheck, Terminal, X } from 'lucide-react';
+import appIcon from './assets/app-icon.png';
 import { tauriApi, type TunnelApi } from './api';
 import { LogsModal } from './components/LogsModal';
 import { ModeTabs } from './components/ModeTabs';
@@ -13,6 +14,8 @@ import type {
   TransportMode,
   TunnelMode,
   TunnelState,
+  HealthSnapshot,
+  ProfileTestResult,
 } from './types';
 import './App.css';
 
@@ -27,6 +30,13 @@ const DEFAULT_SETTINGS: AppSettings = {
   startWithWindows: false,
   autoConnectOnStart: false,
 };
+
+function connectionMessage(raw: string) {
+  if (raw.includes('Não foi possível confirmar o IP') || raw.includes('unexpected EOF') || raw.includes('during handshake')) {
+    return 'Não foi possível verificar a conexão. Tente outro servidor; os detalhes estão nos logs de diagnóstico.';
+  }
+  return raw;
+}
 
 interface AppProps {
   api?: TunnelApi;
@@ -46,6 +56,11 @@ export default function App({ api = tauriApi }: AppProps) {
   const [logsModalOpen, setLogsModalOpen] = useState(false);
   const [logs, setLogs] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
+  const [notice, setNotice] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthSnapshot | null>(null);
+  const operationRef = useRef(0);
+  const settingsRevision = useRef(0);
+  const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
 
   function applySettings(next: AppSettings) {
     settingsRef.current = next;
@@ -54,10 +69,20 @@ export default function App({ api = tauriApi }: AppProps) {
 
   useEffect(() => {
     let active = true;
-    let unlisten: (() => void) | undefined;
+    const listeners: (() => void)[] = [];
+    let latestEvent: TunnelState | undefined;
 
     async function bootstrap() {
       try {
+        const offState = await api.onStateChanged((next) => {
+          latestEvent = next;
+          if (active) setTunnelState(next);
+        });
+        if (!active) { offState(); return; }
+        listeners.push(offState);
+        const offWarning = await api.onWarning((message) => { if (active) setNotice(message); });
+        if (!active) { offWarning(); return; }
+        listeners.push(offWarning);
         const [loadedSettings, currentState, detected] = await Promise.all([
           api.getSettings(),
           api.getState(),
@@ -65,11 +90,8 @@ export default function App({ api = tauriApi }: AppProps) {
         ]);
         if (!active) return;
         applySettings(loadedSettings);
-        setTunnelState(currentState);
+        setTunnelState(latestEvent ?? currentState);
         setInstallations(detected);
-        unlisten = await api.onStateChanged((next) => {
-          if (active) setTunnelState(next);
-        });
       } catch (err) {
         if (active) {
           setTunnelState({ status: 'error', message: String(err) });
@@ -78,30 +100,49 @@ export default function App({ api = tauriApi }: AppProps) {
     }
 
     void bootstrap();
+    const interval = setInterval(() => {
+      void api.getHealth().then((next) => { if (active) setHealth(next); }).catch(() => {});
+      void api.detectDiscord().then((next) => { if (active) setInstallations(next); }).catch(() => {});
+    }, 5000);
     return () => {
       active = false;
-      unlisten?.();
+      clearInterval(interval);
+      listeners.forEach((off) => off());
     };
   }, [api]);
 
   async function updateSettings(patch: Partial<AppSettings>) {
+    const previous = settingsRef.current;
     const next: AppSettings = { ...settingsRef.current, ...patch };
+    const revision = ++settingsRevision.current;
     applySettings(next);
+    const request = saveQueue.current.then(() => api.saveSettings(next));
+    saveQueue.current = request.catch(() => {});
     try {
-      const saved = await api.saveSettings(next);
-      applySettings(saved);
+      const saved = await request;
+      if (settingsRevision.current === revision) applySettings(saved);
+      return true;
     } catch (err) {
-      setTunnelState({ status: 'error', message: String(err) });
+      if (settingsRevision.current === revision) {
+        try { applySettings(await api.getSettings()); } catch { applySettings(previous); }
+      }
+      setNotice(`Não foi possível salvar a preferência: ${String(err)}`);
+      return false;
     }
   }
 
   async function handleConnect(rotateServer = false, preferredHostname?: string) {
+    const operation = ++operationRef.current;
+    setBusy(true);
+    setNotice(null);
+    await saveQueue.current;
+    if (operation !== operationRef.current) return;
     if (settingsRef.current.mode === 'wireGuard' && !settingsRef.current.hasWireguardConf) {
+      setBusy(false);
       setWgModalError(null);
       setWgModalOpen(true);
       return;
     }
-    setBusy(true);
     setTunnelState({
       status: 'connecting',
       step: preferredHostname
@@ -112,41 +153,58 @@ export default function App({ api = tauriApi }: AppProps) {
     });
     try {
       const result = await api.connect(rotateServer, preferredHostname);
+      if (operation !== operationRef.current) return;
       setTunnelState(result);
-      const detected = await api.detectDiscord();
-      setInstallations(detected);
+      void api.detectDiscord().then(setInstallations).catch(() => {});
+      void api.getHealth().then(setHealth).catch(() => {});
     } catch (err) {
-      setTunnelState({ status: 'error', message: String(err) });
+      if (operation === operationRef.current) {
+        try {
+          const current = await api.getState();
+          if (operation !== operationRef.current) return;
+          setTunnelState(current);
+          setNotice(current.status === 'error' ? null : connectionMessage(String(err)));
+        } catch { setTunnelState({ status: 'error', message: String(err) }); }
+      }
     } finally {
-      setBusy(false);
+      if (operation === operationRef.current) setBusy(false);
     }
   }
 
   async function handleDisconnect() {
+    const operation = ++operationRef.current;
     setBusy(true);
     try {
       const result = await api.disconnect();
+      if (operation !== operationRef.current) return;
       setTunnelState(result);
-      const detected = await api.detectDiscord();
-      setInstallations(detected);
+      setHealth(null);
+      void api.detectDiscord().then(setInstallations).catch(() => {});
     } catch (err) {
-      setTunnelState({ status: 'error', message: String(err) });
+      setNotice(String(err));
     } finally {
-      setBusy(false);
+      if (operation === operationRef.current) setBusy(false);
     }
   }
 
   async function handleCountryChange(country: string) {
     if (tunnelState.status === 'connected' && settingsRef.current.mode === 'quick') {
+      const operation = ++operationRef.current;
       applySettings({ ...settingsRef.current, country });
       setBusy(true);
       try {
         const result = await api.switchCountry(country);
+        if (operation !== operationRef.current) return;
         setTunnelState(result);
       } catch (err) {
-        setTunnelState({ status: 'error', message: String(err) });
+        if (operation !== operationRef.current) return;
+        setNotice(String(err));
+        try {
+          const [current, saved] = await Promise.all([api.getState(), api.getSettings()]);
+          if (operation === operationRef.current) { setTunnelState(current); applySettings(saved); }
+        } catch { /* Keep the previous status until the next backend event. */ }
       } finally {
-        setBusy(false);
+        if (operation === operationRef.current) setBusy(false);
       }
     } else {
       await updateSettings({ country });
@@ -190,7 +248,7 @@ export default function App({ api = tauriApi }: AppProps) {
   async function handleSelectServer(hostname: string) {
     setServersModalOpen(false);
     if (settingsRef.current.mode !== 'quick') {
-      await updateSettings({ mode: 'quick' });
+      if (!await updateSettings({ mode: 'quick' })) return;
     }
     await handleConnect(false, hostname);
   }
@@ -212,6 +270,7 @@ export default function App({ api = tauriApi }: AppProps) {
   async function handlePickWireguardFile() {
     setWgModalError(null);
     try {
+      await saveQueue.current;
       const saved = await api.pickAndImportWireguardFile();
       if (!saved) return;
       applySettings(saved);
@@ -225,12 +284,14 @@ export default function App({ api = tauriApi }: AppProps) {
   async function handleImportWireguardText(raw: string, label: string) {
     setWgModalError(null);
     try {
+      await saveQueue.current;
       const saved = await api.importWireguardConf(raw, label);
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setWgModalOpen(false);
     } catch (err) {
       setWgModalError(String(err));
+      throw err;
     }
   }
 
@@ -240,8 +301,18 @@ export default function App({ api = tauriApi }: AppProps) {
       const detected = await api.detectDiscord();
       setInstallations(detected);
     } catch (err) {
-      setTunnelState({ status: 'error', message: String(err) });
+      setNotice(`Não foi possível reiniciar o Discord: ${String(err)}`);
     }
+  }
+
+  async function handleProfileSelect(id: string, remove = false) {
+    setWgModalError(null);
+    try { await saveQueue.current; applySettings(await api.selectWireguardProfile(id, remove)); }
+    catch (err) { setWgModalError(String(err)); }
+  }
+
+  async function handleProfileTest(id: string): Promise<ProfileTestResult> {
+    return api.testWireguardProfile(id);
   }
 
   const isConnected = tunnelState.status === 'connected';
@@ -251,9 +322,12 @@ export default function App({ api = tauriApi }: AppProps) {
   return (
     <main className="app-shell">
       <header className="app-header">
-        <div>
-          <h1>Discord Tunnel</h1>
-          <p className="subtitle">Split tunneling gratuito para transmissão de tela</p>
+        <div className="brand">
+          <img className="brand-icon" src={appIcon} alt="" width="36" height="36" />
+          <div className="brand-copy">
+            <h1>Discord Tunnel</h1>
+            <p className="subtitle">Uma rota para o seu Discord.</p>
+          </div>
         </div>
         <div className="header-right">
           <button
@@ -265,11 +339,10 @@ export default function App({ api = tauriApi }: AppProps) {
           >
             <Terminal size={16} />
           </button>
-          <span className={`route-pill ${isConnected ? 'route-pill-on' : ''}`}>
-            {routeBadge}
-          </span>
         </div>
       </header>
+
+      <div className="section-label"><span>CONEXÃO</span><span className={`route-pill ${isConnected ? 'route-pill-on' : ''}`}>{routeBadge}</span></div>
 
       <ModeTabs
         mode={settings.mode}
@@ -277,23 +350,37 @@ export default function App({ api = tauriApi }: AppProps) {
         onChange={handleModeChange}
       />
 
-      <div className="hero-action">
+      <section className={`connection-hero connection-${tunnelState.status}`} aria-label="Controle da conexão">
+        <div className="hero-heading">
+          <span className="connection-glyph" aria-hidden="true"><ArrowUpRight size={22} strokeWidth={1.6} /></span>
+          <div>
+            <h2>{isConnecting ? 'Preparando sua conexão' : isConnected ? 'Conexão ativa' : tunnelState.status === 'error' ? 'Vamos tentar de novo' : 'Pronto para conectar'}</h2>
+            <p>{isConnecting ? 'Buscando uma rota disponível para o Discord.' : isConnected ? 'O túnel está pronto para o Discord.' : 'Escolha um destino e inicie seu túnel.'}</p>
+          </div>
+        </div>
         <button
           type="button"
           className={`power-btn ${isConnected ? 'power-on' : ''} ${isConnecting ? 'power-busy' : ''}`}
           disabled={isConnecting}
           onClick={() => (isConnected ? handleDisconnect() : handleConnect(false))}
         >
-          <Power size={26} />
-          <span>
-            {isConnecting ? 'CONECTANDO...' : isConnected ? 'DESCONECTAR' : 'CONECTAR'}
-          </span>
+          <span>{isConnecting ? <LoaderCircle className="spin" size={17} /> : <Power size={17} />}<span>{isConnecting ? 'Conectando...' : isConnected ? 'Desconectar' : 'Conectar'}</span></span>
+          {!isConnecting && <ArrowRight size={17} aria-hidden="true" />}
         </button>
-      </div>
+        {isConnecting ? <button type="button" className="cancel-link" onClick={() => void handleDisconnect()}>Cancelar conexão</button> : <p className="hero-footnote"><ShieldCheck size={13} /> Roteamento dedicado ao Discord.</p>}
+      </section>
+
+      {notice && (
+        <div className="notice-banner" role="status">
+          <p>{connectionMessage(notice)}</p>
+          <button type="button" className="icon-btn" aria-label="Dispensar aviso" onClick={() => setNotice(null)}><X size={15} /></button>
+        </div>
+      )}
 
       {tunnelState.status === 'error' && (
         <div className="error-banner" role="alert">
-          <p>{tunnelState.message}</p>
+          <p>{connectionMessage(tunnelState.message)}</p>
+          <button type="button" className="btn-secondary" onClick={() => void handleOpenLogs()}>Ver diagnóstico</button>
         </div>
       )}
 
@@ -306,6 +393,7 @@ export default function App({ api = tauriApi }: AppProps) {
         onSettingToggle={(key, value) => void updateSettings({ [key]: value })}
         onTransportChange={handleTransportChange}
         onRestartDiscord={() => void handleRestartDiscord()}
+        health={health}
       />
 
       <footer className="footer-actions footer-3">
@@ -331,15 +419,18 @@ export default function App({ api = tauriApi }: AppProps) {
           type="button"
           className="btn-secondary"
           disabled={isConnecting || isConnected}
+          aria-label="Perfis WireGuard: importar .conf"
           onClick={() => {
             setWgModalError(null);
             setWgModalOpen(true);
           }}
         >
           <FileKey2 size={14} />
-          <span>Importar .conf</span>
+          <span>Perfis</span>
         </button>
       </footer>
+
+      <div className="app-meta"><span>GRATUITO · SEM ANÚNCIOS</span><span>v0.4.1</span></div>
 
       <WireGuardModal
         open={wgModalOpen}
@@ -347,6 +438,11 @@ export default function App({ api = tauriApi }: AppProps) {
         onClose={() => setWgModalOpen(false)}
         onPickFile={handlePickWireguardFile}
         onImportText={handleImportWireguardText}
+        profiles={settings.wireguardProfiles ?? []}
+        selectedProfileId={settings.selectedWireguardProfileId ?? null}
+        onSelectProfile={handleProfileSelect}
+        onTestProfile={handleProfileTest}
+        onCancelTest={() => api.cancelProfileTest()}
       />
 
       <ServerListModal

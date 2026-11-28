@@ -1,6 +1,6 @@
 [package]
 name = "discord-tunnel"
-version = "0.3.0"
+version = "0.4.1"
 description = "Split tunneling gratuito para Discord no Windows"
 authors = ["Discord Tunnel"]
 edition = "2021"

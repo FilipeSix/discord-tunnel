@@ -62,6 +62,9 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
             true
         }
         IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_unicast_ip(IpAddr::V4(v4));
+            }
             if v6.is_loopback() || v6.is_unspecified() || v6.is_multicast() {
                 return false;
             }
@@ -78,7 +81,10 @@ pub fn is_public_unicast_ip(ip: IpAddr) -> bool {
 pub fn validate_openvpn_config(cfg: &OpenVpnConfig) -> Result<(), VpnGateError> {
     if cfg.server.is_empty()
         || cfg.server.eq_ignore_ascii_case("localhost")
-        || cfg.server.chars().any(|c| c.is_whitespace() || c.is_control())
+        || cfg
+            .server
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
     {
         return Err(VpnGateError::InvalidOvpn("endereço remote inválido"));
     }
@@ -138,7 +144,10 @@ fn extract_xml_block(text: &str, tag: &str) -> Option<String> {
     }
 }
 
-pub fn parse_ovpn_config(ovpn_text: &str, fallback_ip: &str) -> Result<OpenVpnConfig, VpnGateError> {
+pub fn parse_ovpn_config(
+    ovpn_text: &str,
+    fallback_ip: &str,
+) -> Result<OpenVpnConfig, VpnGateError> {
     let ca_pem = extract_xml_block(ovpn_text, "ca")
         .ok_or(VpnGateError::InvalidOvpn("bloco <ca> ausente"))?;
     let client_cert_pem = extract_xml_block(ovpn_text, "cert")
@@ -155,7 +164,10 @@ pub fn parse_ovpn_config(ovpn_text: &str, fallback_ip: &str) -> Result<OpenVpnCo
 
     for raw_line in ovpn_text.lines() {
         let line = raw_line.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') || line.starts_with('<')
+        if line.is_empty()
+            || line.starts_with('#')
+            || line.starts_with(';')
+            || line.starts_with('<')
         {
             continue;
         }
@@ -376,12 +388,21 @@ mod tests {
     fn parses_csv_filtering_out_brazil_and_ranks_preferred_country_and_speed() {
         let b64_br =
             base64::engine::general_purpose::STANDARD.encode(sample_ovpn("tcp", "192.0.2.1", 443));
-        let b64_ar = base64::engine::general_purpose::STANDARD
-            .encode(sample_ovpn("udp", "198.51.100.10", 4086));
-        let b64_jp = base64::engine::general_purpose::STANDARD
-            .encode(sample_ovpn("tcp", "203.0.113.20", 443));
-        let b64_us = base64::engine::general_purpose::STANDARD
-            .encode(sample_ovpn("tcp", "198.51.100.9", 443));
+        let b64_ar = base64::engine::general_purpose::STANDARD.encode(sample_ovpn(
+            "udp",
+            "198.51.100.10",
+            4086,
+        ));
+        let b64_jp = base64::engine::general_purpose::STANDARD.encode(sample_ovpn(
+            "tcp",
+            "203.0.113.20",
+            443,
+        ));
+        let b64_us = base64::engine::general_purpose::STANDARD.encode(sample_ovpn(
+            "tcp",
+            "198.51.100.9",
+            443,
+        ));
 
         let csv = format!(
             "*vpn_servers\r\n#HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64\r\n\
@@ -435,8 +456,7 @@ mod tests {
         let loopback_ovpn = sample_ovpn("udp", "127.0.0.1", 443);
         assert!(parse_ovpn_config(&loopback_ovpn, "198.51.100.10").is_err());
 
-        let weak_cipher = sample_ovpn("udp", "198.51.100.10", 443)
-            .replace("AES-128-CBC", "BF-CBC");
+        let weak_cipher = sample_ovpn("udp", "198.51.100.10", 443).replace("AES-128-CBC", "BF-CBC");
         assert!(parse_ovpn_config(&weak_cipher, "198.51.100.10").is_err());
 
         let weak_auth = sample_ovpn("udp", "198.51.100.10", 443).replace("auth SHA1", "auth MD5");
@@ -446,8 +466,11 @@ mod tests {
         assert!(parse_ovpn_config(bad_pem, "198.51.100.10").is_err());
 
         // Malicious CSV with private/CIDR cols[1] must be dropped
-        let valid_b64 = base64::engine::general_purpose::STANDARD
-            .encode(sample_ovpn("udp", "198.51.100.10", 443));
+        let valid_b64 = base64::engine::general_purpose::STANDARD.encode(sample_ovpn(
+            "udp",
+            "198.51.100.10",
+            443,
+        ));
         let bad_csv = format!(
             "evil,127.0.0.1,9999999,1,999999999,United States,US,1,1,1,1,2weeks,op,,{valid_b64}\n\
              evil2,0.0.0.0/0,9999999,1,999999999,United States,US,1,1,1,1,2weeks,op,,{valid_b64}\n"

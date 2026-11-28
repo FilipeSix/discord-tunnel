@@ -5,6 +5,8 @@ import type {
   DiscordInstallation,
   QuickServerSummary,
   TunnelState,
+  ProfileTestResult,
+  HealthSnapshot,
 } from './types';
 
 export interface TunnelApi {
@@ -21,6 +23,11 @@ export interface TunnelApi {
   detectDiscord: () => Promise<DiscordInstallation[]>;
   restartDiscordNow: () => Promise<void>;
   onStateChanged: (cb: (state: TunnelState) => void) => Promise<UnlistenFn>;
+  onWarning: (cb: (message: string) => void) => Promise<UnlistenFn>;
+  getHealth: () => Promise<HealthSnapshot>;
+  selectWireguardProfile: (id: string, remove?: boolean) => Promise<AppSettings>;
+  testWireguardProfile: (id: string) => Promise<ProfileTestResult>;
+  cancelProfileTest: () => Promise<void>;
 }
 
 export const tauriApi: TunnelApi = {
@@ -56,4 +63,9 @@ export const tauriApi: TunnelApi = {
   restartDiscordNow: () => invoke<void>('restart_discord_now'),
   onStateChanged: (cb) =>
     listen<TunnelState>('tunnel-state-changed', (event) => cb(event.payload)),
+  onWarning: (cb) => listen<string>('app-warning', (event) => cb(event.payload)),
+  getHealth: () => invoke<HealthSnapshot>('get_health'),
+  selectWireguardProfile: (id, remove = false) => invoke<AppSettings>('select_wireguard_profile', { id, remove }),
+  testWireguardProfile: (id) => invoke<ProfileTestResult>('test_wireguard_profile', { id }),
+  cancelProfileTest: () => invoke<void>('cancel_profile_test'),
 };

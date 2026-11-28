@@ -18,8 +18,8 @@ export function ModeTabs({ mode, disabled, onChange }: ModeTabsProps) {
         disabled={disabled}
         onClick={() => onChange('quick')}
       >
-        <Zap size={15} />
-        <span>Rápido (1-clique)</span>
+        <Zap size={16} />
+        <span><strong>Rápido</strong><small>Sem conta</small></span>
       </button>
       <button
         type="button"
@@ -29,8 +29,8 @@ export function ModeTabs({ mode, disabled, onChange }: ModeTabsProps) {
         disabled={disabled}
         onClick={() => onChange('wireGuard')}
       >
-        <Shield size={15} />
-        <span>WireGuard (Proton)</span>
+        <Shield size={16} />
+        <span><strong>WireGuard</strong><small>Seu perfil .conf</small></span>
       </button>
     </div>
   );

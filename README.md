@@ -1,18 +1,35 @@
 # Discord Tunnel
 
-Aplicativo desktop **100% gratuito e open-source** para Windows (Tauri v2 + Rust + `sing-box` v1.14) que faz *split tunneling* apenas para o Discord — liberando o compartilhamento de tela no Brasil **sem colocar jogos, navegador ou downloads na VPN**.
+## Estado atual (0.4.1)
+
+- Interface atualizada em React 19 e Lucide, com tema grafite, preferências recolhíveis e um novo ícone em múltiplas resoluções.
+
+- O modo rápido usa **VPNGate/OpenVPN**, executado pelo **sing-box 1.14.6**. O `warp-plus` pertence ao planejamento inicial e não é uma dependência atual.
+- O modo WireGuard aceita um perfil `.conf` fornecido pelo usuário. As credenciais persistidas são protegidas pelo Windows DPAPI.
+- O Proxy Leve inicia o Discord com um proxy SOCKS5 local, sem elevação. O TUN usa um helper nativo elevado para rotear TCP e UDP por processo.
+- O monitor verifica o acesso HTTPS e o país de saída a cada 30 segundos, além de observar o processo. Três verificações consecutivas com falha acionam a recuperação no Proxy, com até três tentativas e intervalos progressivos. Uma falha isolada não interrompe a sessão. O TUN é monitorado e solicita reconexão manual para evitar novas elevações inesperadas.
+- Se os verificadores de IP falharem mas o site do Discord continuar respondendo pelo túnel, a sessão é mantida com aviso de país não reconfirmado. Um IP confirmado no Brasil é rejeitado e provoca recuperação sem aguardar três falhas.
+- A seleção usa estimativas de latência TCP medidas no computador e histórico local de sucessos/falhas. Até 16 candidatos são sondados, com limite de 4 sondas simultâneas e cache de 3 minutos. Um servidor UDP não é descartado só porque não respondeu à sonda TCP.
+- O histórico de até 256 servidores fica em `server-history.json` no diretório de dados do aplicativo. Falhas consecutivas geram uma penalidade e um intervalo de preferência de 1 a 5 minutos. A porta SOCKS5 permanece estável entre tentativas e reconexões.
+- É possível cancelar conexões em andamento, consultar diagnósticos com remoção de credenciais e ver um aviso quando o país real difere do solicitado. Falhas ao salvar preferências ou reiniciar o Discord não substituem o estado do túnel.
+- Até 20 perfis WireGuard podem ser importados, testados separadamente, selecionados e removidos. Cada teste usa Proxy Leve, dura no máximo 40 segundos e não reinicia o Discord. O perfil anterior é migrado automaticamente. Importar novamente o mesmo nome substitui seu conteúdo.
+- Os documentos em `docs/superpowers/` registram o planejamento original; as diferenças atuais estão descritas nesta seção e no código.
+
+A validação automatizada cobre a interface, os parsers, seleção/histórico, cancelamento, monitoramento e configurações geradas, incluindo `sing-box check`. A transmissão de tela real e o isolamento de tráfego no Windows precisam de validação manual conforme [a matriz de aceitação](docs/validacao-manual.md). Latência TCP e acesso HTTPS são indicadores; o app não mede automaticamente upload, perda de pacotes de mídia ou qualidade da transmissão.
+
+Aplicativo desktop **gratuito e open-source** para Windows (Tauri v2 + Rust + `sing-box` v1.14) que oferece *split tunneling* para o Discord, com o objetivo de usar uma saída fora do Brasil preservando a conexão normal dos demais aplicativos. A disponibilidade e a qualidade dependem dos servidores e da rede do usuário.
 
 ## Recursos
 
 - **Modo Rápido (1-clique, sem conta):** busca servidores gratuitos fora do Brasil via VPNGate, prioriza nós próximos/rápidos (ex.: Argentina/EUA), mostra lista visual de servidores com Mbps/ping e troca de nó em 1 clique.
-- **Modo Estável (WireGuard / Proton VPN Free):** importe um `.conf` gratuito do Proton VPN Free (dados ilimitados e alta estabilidade para vídeo 1080p60) seguindo o guia em 4 passos no próprio app.
+- **WireGuard:** importe um `.conf` de um provedor compatível, como o Proton VPN Free, seguindo o guia no app. A criação de uma conta gratuita pode ser necessária.
 - **Dois transportes:**
-  - **Proxy Leve (sem Admin):** *userspace* com impacto zero nos jogos.
-  - **TUN Completo (TCP+UDP, Admin):** isola todos os Discords (`Normal`, `PTB`, `Canary`) incluindo vídeo UDP e bloqueando vazamentos IPv6/DNS.
+  - **Proxy Leve (sem Admin):** proxy local aplicado ao Discord por parâmetros de inicialização.
+  - **TUN Completo (TCP+UDP, Admin):** regras por processo para Discord Normal, PTB e Canary, com tratamento de DNS/IPv6.
 - **Uso diário sem dor de cabeça:**
   - Instância única (*Single Instance*) + bandeja do sistema (*System Tray*).
   - Reinicia automaticamente **todos** os Discords abertos (`Normal` + `PTB` + `Canary`) ao conectar/desconectar.
-  - Reconexão automática caso um servidor gratuito caia no meio da call.
+  - Monitoramento periódico e reconexão limitada no Proxy Leve, preservando a porta usada pelo Discord.
   - Opção de iniciar minimizado com o Windows e visualizador de logs do `sing-box`.
 
 ## Aviso do Windows SmartScreen (ao instalar)
@@ -34,15 +51,32 @@ powershell -ExecutionPolicy Bypass -File scripts/download-sidecars.ps1
 # 2. Rodar em modo desenvolvimento
 pnpm.cmd tauri dev
 
-# 3. Rodar todos os testes (35 Rust + 9 Frontend)
+# 3. Rodar os testes locais (os testes de rede ficam ignorados por padrão)
 pnpm.cmd typecheck
 pnpm.cmd test
-cargo test --manifest-path src-tauri/Cargo.toml --lib
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
 # 4. Gerar instaladores Windows (.exe / .msi)
 pnpm.cmd tauri build
 ```
 
+Para gerar um pacote sem instalador usando o executável de produção e os sidecars já presentes:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/package-portable.ps1
+```
+
+O ZIP em `release-artifacts/` inclui o aplicativo, os dois binários de rede, instruções e hashes SHA-256. Extraia todos os arquivos juntos. Os instaladores MSI/NSIS podem precisar baixar ferramentas de empacotamento durante a primeira compilação; o pacote sem instalador requer o WebView2 já instalado.
+
+Em ambientes restritos, os testes Rust precisam de uma pasta temporária gravável. Se houver `Acesso negado` ao salvar arquivos temporários, execute os testes em uma sessão PowerShell com:
+
+```powershell
+New-Item -ItemType Directory -Force .superpowers/test-tmp | Out-Null
+$env:TEMP = (Resolve-Path .superpowers/test-tmp).Path
+$env:TMP = $env:TEMP
+cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+```
+
 ## Como publicar uma nova versão no GitHub
 
-Crie uma tag `v0.1.0` (ou `v0.2.0`) e faça `git push origin v0.1.0` — o workflow em `.github/workflows/release.yml` executa todos os testes, compila os instaladores `.exe` e `.msi` no Windows e cria a Release automaticamente.
+Atualize a versão em `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` e `src-tauri/tauri.conf.json`. Depois crie a tag correspondente (por exemplo, `v0.4.1`) e faça `git push origin v0.4.1`. O workflow em `.github/workflows/release.yml` executa os testes, compila os instaladores `.exe` e `.msi` no Windows e publica a Release.

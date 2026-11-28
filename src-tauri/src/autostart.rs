@@ -14,7 +14,9 @@ pub fn set_windows_autostart(enabled: bool, exe_path: &Path) -> Result<(), Strin
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
     let key = hkcu
         .open_subkey_with_flags(RUN_SUBKEY, KEY_WRITE)
-        .map_err(|e| format!("Não foi possível abrir o registro de inicialização do Windows: {e}"))?;
+        .map_err(|e| {
+            format!("Não foi possível abrir o registro de inicialização do Windows: {e}")
+        })?;
 
     if enabled {
         let cmd = format_autostart_command(exe_path);

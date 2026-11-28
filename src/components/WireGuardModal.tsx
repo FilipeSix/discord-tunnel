@@ -1,5 +1,7 @@
-import { useState } from 'react';
-import { FileUp, X } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ChevronDown, FileUp, X } from 'lucide-react';
+import type { WireGuardProfile, ProfileTestResult } from '../types';
+import { useModalFocus } from './useModalFocus';
 
 interface WireGuardModalProps {
   open: boolean;
@@ -7,6 +9,11 @@ interface WireGuardModalProps {
   onClose: () => void;
   onPickFile: () => Promise<void>;
   onImportText: (raw: string, label: string) => Promise<void>;
+  profiles: WireGuardProfile[];
+  selectedProfileId: string | null;
+  onSelectProfile: (id: string, remove?: boolean) => Promise<void>;
+  onTestProfile: (id: string) => Promise<ProfileTestResult>;
+  onCancelTest: () => Promise<void>;
 }
 
 export function WireGuardModal({
@@ -15,9 +22,20 @@ export function WireGuardModal({
   onClose,
   onPickFile,
   onImportText,
+  profiles,
+  selectedProfileId,
+  onSelectProfile,
+  onTestProfile,
+  onCancelTest,
 }: WireGuardModalProps) {
   const [pasted, setPasted] = useState('');
   const [saving, setSaving] = useState(false);
+  const [label, setLabel] = useState('proton-wireguard.conf');
+  const [testing, setTesting] = useState<string | null>(null);
+  const [results, setResults] = useState<Record<string, ProfileTestResult>>({});
+  const testRun = useRef(0);
+  const modalRef = useModalFocus(open, onClose, saving || !!testing);
+  useEffect(() => { if (open) setResults({}); }, [open]);
 
   if (!open) return null;
 
@@ -25,35 +43,76 @@ export function WireGuardModal({
     if (!pasted.trim()) return;
     setSaving(true);
     try {
-      await onImportText(pasted, 'proton-wireguard.conf');
+      await onImportText(pasted, label.trim() || 'wireguard.conf');
       setPasted('');
+    } catch {
+      // Keep the pasted configuration available for correction when validation fails.
     } finally {
       setSaving(false);
     }
   }
 
+  async function testProfile(id: string) {
+    const run = ++testRun.current;
+    setTesting(id);
+    try {
+      const result = await onTestProfile(id);
+      if (run === testRun.current) setResults((prev) => ({ ...prev, [id]: result }));
+    } catch (err) {
+      if (run === testRun.current) setResults((prev) => ({ ...prev, [id]: { profileId: id, latencyMs: null, country: null, error: String(err) } }));
+    } finally { if (run === testRun.current) setTesting(null); }
+  }
+
+  async function cancelTest() {
+    ++testRun.current;
+    try { await onCancelTest(); } catch { /* The main diagnostic remains available if the backend is unavailable. */ }
+    finally { setTesting(null); }
+  }
+
+  const best = Object.values(results).filter((r) => r.latencyMs != null && !r.error && profiles.some((p) => p.id === r.profileId)).sort((a, b) => a.latencyMs! - b.latencyMs!)[0];
+
+  async function chooseProfile(id: string, remove = false) {
+    setSaving(true);
+    try { await onSelectProfile(id, remove); } finally { setSaving(false); }
+  }
+
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Importar WireGuard">
-      <div className="modal-card">
+      <div className="modal-card" ref={modalRef}>
         <div className="modal-header">
-          <h2>Importar WireGuard (.conf)</h2>
-          <button type="button" className="icon-btn" onClick={onClose} aria-label="Fechar">
+          <h2>Perfis WireGuard</h2>
+          <button type="button" className="icon-btn" onClick={onClose} disabled={!!testing || saving} aria-label="Fechar">
             <X size={16} />
           </button>
         </div>
 
-        <ol className="guide-list">
+        {profiles.length > 0 && <section className="profile-list" aria-label="Perfis WireGuard salvos">
+          <p className="text-muted">Teste cada perfil por um túnel separado, sem reiniciar o Discord. O teste confirma acesso HTTPS e saída fora do Brasil; não mede upload.</p>
+          {profiles.map((profile) => <div className="profile-item" key={profile.id}>
+            <strong>{profile.label}{selectedProfileId === profile.id ? ' · selecionado' : ''}</strong>
+            <div className="profile-actions">
+              <button type="button" className="btn-secondary" disabled={saving || !!testing} onClick={() => void chooseProfile(profile.id)}>Usar</button>
+              <button type="button" className="btn-secondary" disabled={saving || !!testing} onClick={() => void testProfile(profile.id)}>{testing === profile.id ? 'Testando...' : 'Testar'}</button>
+              <button type="button" className="btn-secondary" disabled={saving || !!testing} onClick={() => void chooseProfile(profile.id, true)}>Remover</button>
+            </div>
+            {results[profile.id] && <small className={results[profile.id].error ? 'error-text' : 'text-ok'}>{results[profile.id].error ? 'Falha na conexão. Verifique o perfil ou teste novamente.' : `${results[profile.id].latencyMs} ms · ${results[profile.id].country}`}</small>}
+          </div>)}
+          {testing && <button type="button" className="btn-secondary" onClick={() => void cancelTest()}>Cancelar teste</button>}
+          {best && <button type="button" className="btn-secondary" disabled={!!testing || saving} onClick={() => void chooseProfile(best.profileId)}>Usar menor latência entre os perfis testados</button>}
+        </section>}
+
+        <details className="import-guide"><summary>Como obter um perfil gratuito <ChevronDown size={14} aria-hidden="true" /></summary><ol className="guide-list">
           <li>Crie uma conta gratuita no <strong>Proton VPN Free</strong> (dados ilimitados).</li>
           <li>No painel web, vá em <strong>Downloads → WireGuard</strong>.</li>
           <li>Escolha um servidor grátis fora do Brasil (ex.: <strong>US</strong> ou <strong>NL</strong>) e clique em <strong>Create</strong>.</li>
           <li>Importe o arquivo <code>.conf</code> baixado abaixo:</li>
-        </ol>
+        </ol></details>
 
         <button
           type="button"
           className="btn-primary full-width"
           onClick={onPickFile}
-          disabled={saving}
+          disabled={saving || !!testing}
         >
           <FileUp size={15} />
           <span>Escolher arquivo .conf</span>
@@ -61,24 +120,28 @@ export function WireGuardModal({
 
         <div className="divider">ou cole o conteúdo do .conf</div>
 
+        <label className="text-muted" htmlFor="profile-label">Nome do perfil</label>
+        <input id="profile-label" className="select" value={label} maxLength={120} disabled={saving || !!testing} onChange={(e) => setLabel(e.target.value)} />
+
         <textarea
           className="conf-textarea"
           rows={5}
           placeholder="[Interface]&#10;PrivateKey = ...&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = ..."
           value={pasted}
           onChange={(e) => setPasted(e.target.value)}
+          disabled={saving || !!testing}
         />
 
         {error && <p className="error-text">{error}</p>}
 
         <div className="modal-actions">
-          <button type="button" className="btn-secondary" onClick={onClose}>
+          <button type="button" className="btn-secondary" onClick={onClose} disabled={saving || !!testing}>
             Cancelar
           </button>
           <button
             type="button"
             className="btn-primary"
-            disabled={saving || !pasted.trim()}
+            disabled={saving || !!testing || !pasted.trim()}
             onClick={handlePasteSubmit}
           >
             Salvar configuração

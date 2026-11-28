@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { Copy, RefreshCw, X } from 'lucide-react';
+import { useModalFocus } from './useModalFocus';
 
 interface LogsModalProps {
   open: boolean;
@@ -10,6 +11,7 @@ interface LogsModalProps {
 
 export function LogsModal({ open, logs, onClose, onRefresh }: LogsModalProps) {
   const [copied, setCopied] = useState(false);
+  const modalRef = useModalFocus(open, onClose);
 
   if (!open) return null;
 
@@ -27,9 +29,9 @@ export function LogsModal({ open, logs, onClose, onRefresh }: LogsModalProps) {
 
   return (
     <div className="modal-backdrop" role="dialog" aria-modal="true" aria-label="Logs de diagnóstico">
-      <div className="modal-card modal-wide">
+      <div className="modal-card modal-wide" ref={modalRef}>
         <div className="modal-header">
-          <h2>Logs do sing-box</h2>
+          <h2>Diagnóstico</h2>
           <div className="modal-header-actions">
             <button
               type="button"
@@ -45,6 +47,8 @@ export function LogsModal({ open, logs, onClose, onRefresh }: LogsModalProps) {
             </button>
           </div>
         </div>
+
+        <p className="server-explanation text-muted">Histórico desta sessão. Credenciais são ocultadas antes de exibir ou copiar os registros.</p>
 
         <pre className="logs-box">
           {logs.length > 0

@@ -1,10 +1,11 @@
-import { Globe, Monitor, RefreshCw, ShieldAlert, Wifi } from 'lucide-react';
+import { Activity, ChevronDown, Globe, Monitor, RefreshCw, ShieldCheck, SlidersHorizontal } from 'lucide-react';
 import {
   COUNTRY_OPTIONS,
   type AppSettings,
   type DiscordInstallation,
   type TransportMode,
   type TunnelState,
+  type HealthSnapshot,
 } from '../types';
 
 interface StatusPanelProps {
@@ -19,6 +20,7 @@ interface StatusPanelProps {
   ) => void;
   onTransportChange: (transport: TransportMode) => void;
   onRestartDiscord: () => void;
+  health?: HealthSnapshot | null;
 }
 
 export function StatusPanel({
@@ -30,6 +32,7 @@ export function StatusPanel({
   onSettingToggle,
   onTransportChange,
   onRestartDiscord,
+  health,
 }: StatusPanelProps) {
   const runningInstalls = installations.filter((i) => i.running);
   const hasAny = installations.length > 0;
@@ -41,10 +44,11 @@ export function StatusPanel({
         : 'Não encontrado';
 
   return (
-    <section className="panel">
-      <div className="row">
+    <div className="status-stack">
+    <section className="panel connection-panel">
+      <div className="row panel-header">
         <span className="row-label">
-          <Wifi size={14} /> Status
+          <Activity size={14} /> Detalhes da conexão
         </span>
         <span className={`badge badge-${state.status}`}>
           {state.status === 'disconnected' && 'Desconectado'}
@@ -63,7 +67,7 @@ export function StatusPanel({
             <strong className="metric-val">{state.exitIp}</strong>
           </div>
           <div>
-            <span className="metric-key">Ping</span>
+            <span className="metric-key">Latência aprox.</span>
             <strong className="metric-val">{state.latencyMs} ms</strong>
           </div>
           <div>
@@ -74,6 +78,31 @@ export function StatusPanel({
           </div>
         </div>
       )}
+
+      {state.status === 'connected' && (
+        <>
+          <p className={`health-line ${health?.status === 'degraded' ? 'health-degraded' : ''}`} role="status">
+            {health?.message ?? 'Túnel verificado. A qualidade da chamada depende da conexão com o Discord.'}
+          </p>
+          {health?.checkedAt && <small className="text-muted">Última verificação: {new Date(health.checkedAt * 1000).toLocaleTimeString('pt-BR')}</small>}
+          {settings.mode === 'quick' && settings.country !== 'AUTO' && state.country !== settings.country && (
+            <p className="health-line health-degraded" role="status">
+              Não foi possível usar o país solicitado ({settings.country}). Conectado pela alternativa {state.country}.
+            </p>
+          )}
+        </>
+      )}
+
+      {state.status === 'connected' && <details className="manual-check">
+        <summary>Verificar chamada e transmissão no Discord</summary>
+        <ol>
+          <li>Entre em uma chamada e confirme que você escuta e é ouvido.</li>
+          <li>Compartilhe uma tela por pelo menos 10 minutos e peça para outra pessoa confirmar áudio, imagem e travamentos.</li>
+          <li>Confira se jogos e navegador continuam funcionando normalmente.</li>
+          <li>Ao desconectar o túnel, confirme que o Discord volta a funcionar pela conexão normal.</li>
+        </ol>
+        <p>O teste automático verifica o túnel; estes passos verificam a experiência real no Discord.</p>
+      </details>}
 
       <div className="row">
         <span className="row-label">
@@ -97,8 +126,9 @@ export function StatusPanel({
         </div>
       </div>
 
+      <div className="field-grid">
       {settings.mode === 'quick' ? (
-        <div className="row">
+        <div className="field">
           <label className="row-label" htmlFor="country-select">
             <Globe size={14} /> País
           </label>
@@ -117,7 +147,7 @@ export function StatusPanel({
           </select>
         </div>
       ) : (
-        <div className="row">
+        <div className="field">
           <span className="row-label">Perfil WireGuard</span>
           <span className="text-muted truncate">
             {settings.wireguardLabel ?? 'Nenhum .conf importado'}
@@ -125,9 +155,9 @@ export function StatusPanel({
         </div>
       )}
 
-      <div className="row">
+      <div className="field">
         <label className="row-label" htmlFor="transport-select">
-          <ShieldAlert size={14} /> Transporte
+          <ShieldCheck size={14} /> Transporte
         </label>
         <select
           id="transport-select"
@@ -136,50 +166,60 @@ export function StatusPanel({
           disabled={busy || state.status === 'connected'}
           onChange={(e) => onTransportChange(e.target.value as TransportMode)}
         >
-          <option value="proxy">Proxy Leve (sem Admin)</option>
-          <option value="tun">TUN Completo (TCP+UDP, Admin)</option>
+          <option value="proxy">Proxy leve · sem admin</option>
+          <option value="tun">TUN · TCP + UDP</option>
         </select>
       </div>
+      </div>
+    </section>
 
+    <details className="panel preferences-panel">
+      <summary className="panel-header"><span><SlidersHorizontal size={14} aria-hidden="true" /> Preferências</span><ChevronDown className="disclosure-chevron" size={14} aria-hidden="true" /></summary>
       <div className="checkbox-group">
         <label className="checkbox-row">
           <input
             type="checkbox"
+            aria-label="Reiniciar Discord(s) automaticamente ao conectar"
             checked={settings.autoRestartDiscord}
             onChange={(e) => onSettingToggle('autoRestartDiscord', e.target.checked)}
           />
-          <span>Reiniciar Discord(s) automaticamente ao conectar</span>
+          <span className="preference-copy"><strong>Reiniciar o Discord</strong><small>Aplicar a rota ao conectar</small></span>
         </label>
 
         <label className="checkbox-row">
           <input
             type="checkbox"
+            aria-label="Reconectar automaticamente se o servidor cair"
             checked={settings.autoReconnect}
+            disabled={settings.transport === 'tun'}
             onChange={(e) => onSettingToggle('autoReconnect', e.target.checked)}
           />
-          <span>Reconectar automaticamente se o servidor cair</span>
+          <span className="preference-copy"><strong>Reconexão automática</strong><small>{settings.transport === 'tun' ? 'No TUN, reconecte com permissão de admin' : 'Recuperar a conexão se o servidor cair'}</small></span>
         </label>
 
         <label className="checkbox-row">
           <input
             type="checkbox"
+            aria-label="Iniciar com o Windows (minimizado na bandeja)"
             checked={settings.startWithWindows}
             onChange={(e) => onSettingToggle('startWithWindows', e.target.checked)}
           />
-          <span>Iniciar com o Windows (minimizado na bandeja)</span>
+          <span className="preference-copy"><strong>Iniciar com o Windows</strong><small>Abrir minimizado na bandeja</small></span>
         </label>
 
         {settings.startWithWindows && (
           <label className="checkbox-row checkbox-indent">
             <input
               type="checkbox"
+              aria-label="Conectar túnel automaticamente ao iniciar (Proxy Leve)"
               checked={settings.autoConnectOnStart}
               onChange={(e) => onSettingToggle('autoConnectOnStart', e.target.checked)}
             />
-            <span>Conectar túnel automaticamente ao iniciar (Proxy Leve)</span>
+            <span className="preference-copy"><strong>Conectar ao iniciar</strong><small>Disponível no Proxy leve</small></span>
           </label>
         )}
       </div>
-    </section>
+    </details>
+    </div>
   );
 }

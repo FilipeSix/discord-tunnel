@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import App from './App';
 import type { TunnelApi } from './api';
 import type {
@@ -82,11 +82,120 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     detectDiscord: vi.fn(async () => installs),
     restartDiscordNow: vi.fn(async () => {}),
     onStateChanged: vi.fn(async () => () => {}),
+    onWarning: vi.fn(async () => () => {}),
+    getHealth: vi.fn(async () => ({ status: 'healthy' as const, message: 'Túnel verificado.', checkedAt: null, consecutiveFailures: 0 })),
+    selectWireguardProfile: vi.fn(async () => defaultSettings),
+    testWireguardProfile: vi.fn(async (id) => ({ profileId: id, latencyMs: 50, country: 'US', error: null })),
+    cancelProfileTest: vi.fn(async () => {}),
     ...overrides,
   };
 }
 
 describe('Discord Tunnel App', () => {
+  const connected: TunnelState = { status: 'connected', exitIp: '198.51.100.10', country: 'AR', serverName: 'ar-fast', latencyMs: 38, mode: 'quick', transport: 'proxy', proxyPort: 10808 };
+
+  it('supports Escape and restores keyboard focus after closing a modal', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+    await screen.findByText(/Discord \(rodando\)/i);
+    const trigger = screen.getByRole('button', { name: /Importar \.conf/i });
+    trigger.focus();
+    fireEvent.click(trigger);
+    expect(screen.getByRole('button', { name: /^fechar$/i })).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Escape' });
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(trigger).toHaveFocus();
+  });
+
+  it('serializes rapid preference changes without reverting the newer selection', async () => {
+    let firstSaved!: (settings: AppSettings) => void;
+    const calls: AppSettings[] = [];
+    const api = makeMockApi({ saveSettings: vi.fn((settings) => {
+      calls.push(settings);
+      return calls.length === 1 ? new Promise<AppSettings>((resolve) => { firstSaved = resolve; }) : Promise.resolve(settings);
+    }) });
+    render(<App api={api} />);
+    await screen.findByText(/Discord \(rodando\)/i);
+    fireEvent.change(screen.getByLabelText(/Transporte/i), { target: { value: 'tun' } });
+    fireEvent.click(screen.getByRole('tab', { name: /WireGuard/i }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    await act(async () => { firstSaved(calls[0]); });
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toMatchObject({ mode: 'wireGuard', transport: 'tun' });
+    expect(screen.getByLabelText(/Transporte/i)).toHaveValue('tun');
+    expect(screen.getByRole('tab', { name: /WireGuard/i })).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('keeps a connected tunnel controllable when saving a preference fails', async () => {
+    const api = makeMockApi({ getState: vi.fn(async () => connected), saveSettings: vi.fn(async () => { throw new Error('Disco indisponível'); }) });
+    render(<App api={api} />);
+    await screen.findByRole('button', { name: /^desconectar$/i });
+    fireEvent.click(screen.getByText('Preferências'));
+    fireEvent.click(screen.getByLabelText(/Reconectar automaticamente/i));
+    await screen.findByText(/Não foi possível salvar a preferência/i);
+    expect(screen.getByRole('button', { name: /^desconectar$/i })).toBeEnabled();
+    expect(screen.getByLabelText(/Reconectar automaticamente/i)).toBeChecked();
+  });
+
+  it('keeps tunnel status connected when restarting Discord fails', async () => {
+    const api = makeMockApi({ getState: vi.fn(async () => connected), restartDiscordNow: vi.fn(async () => { throw new Error('Permissão negada'); }) });
+    render(<App api={api} />);
+    await screen.findByRole('button', { name: /^desconectar$/i });
+    fireEvent.click(screen.getByTitle('Reiniciar Discord(s) agora'));
+    await screen.findByText(/Não foi possível reiniciar o Discord/i);
+    expect(screen.getByRole('button', { name: /^desconectar$/i })).toBeEnabled();
+  });
+
+  it('ignores a late connect response after the user cancels', async () => {
+    let finish!: (state: TunnelState) => void;
+    const api = makeMockApi({ connect: vi.fn(() => new Promise<TunnelState>((resolve) => { finish = resolve; })) });
+    render(<App api={api} />);
+    await screen.findByText(/Discord \(rodando\)/i);
+    fireEvent.click(screen.getByRole('button', { name: /^conectar$/i }));
+    fireEvent.click(await screen.findByRole('button', { name: /Cancelar conexão/i }));
+    await waitFor(() => expect(api.disconnect).toHaveBeenCalled());
+    await act(async () => { finish(connected); });
+    expect(screen.getByText('Desconectado')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^desconectar$/i })).not.toBeInTheDocument();
+  });
+
+  it('warns when the selected country differs from the verified exit country', async () => {
+    const api = makeMockApi({ getState: vi.fn(async () => connected) });
+    const settings = await api.getSettings();
+    api.getSettings = vi.fn(async () => ({ ...settings, country: 'US' }));
+    render(<App api={api} />);
+    expect(await screen.findByText(/país solicitado \(US\)/i)).toBeInTheDocument();
+  });
+
+  it('keeps invalid pasted profile text for correction', async () => {
+    const api = makeMockApi({ importWireguardConf: vi.fn(async () => { throw new Error('Endpoint ausente'); }) });
+    render(<App api={api} />);
+    await screen.findByText(/Discord \(rodando\)/i);
+    fireEvent.click(screen.getByRole('button', { name: /Importar \.conf/i }));
+    const input = screen.getByPlaceholderText(/PrivateKey/i);
+    fireEvent.change(input, { target: { value: '[Interface]\nPrivateKey = invalid' } });
+    fireEvent.click(screen.getByRole('button', { name: /Salvar configuração/i }));
+    await screen.findByText(/Endpoint ausente/);
+    expect(input).toHaveValue('[Interface]\nPrivateKey = invalid');
+  });
+
+  it('tests saved profiles independently and selects the lowest measured latency', async () => {
+    const api = makeMockApi({
+      testWireguardProfile: vi.fn(async (id) => ({ profileId: id, latencyMs: id === 'a' ? 90 : 40, country: 'US', error: null })),
+    });
+    const settings = { ...await api.getSettings(), wireguardProfiles: [{ id: 'a', label: 'US A' }, { id: 'b', label: 'US B' }], selectedWireguardProfileId: 'a' };
+    api.getSettings = vi.fn(async () => settings);
+    render(<App api={api} />);
+    await screen.findByText(/Discord \(rodando\)/i);
+    fireEvent.click(screen.getByRole('button', { name: /Importar \.conf/i }));
+    fireEvent.click(screen.getAllByRole('button', { name: /^testar$/i })[0]);
+    await screen.findByText('90 ms · US');
+    fireEvent.click(screen.getAllByRole('button', { name: /^testar$/i })[1]);
+    await screen.findByText('40 ms · US');
+    fireEvent.click(screen.getByRole('button', { name: /Usar menor latência/i }));
+    await waitFor(() => expect(api.selectWireguardProfile).toHaveBeenCalledWith('b', false));
+    expect(api.connect).not.toHaveBeenCalled();
+  });
   it('renders disconnected state, connects in Quick mode, and shows foreign exit IP', async () => {
     const api = makeMockApi();
     render(<App api={api} />);
@@ -251,6 +360,7 @@ describe('Discord Tunnel App', () => {
       );
     });
 
+    fireEvent.click(screen.getByText('Preferências'));
     fireEvent.click(screen.getByLabelText(/Iniciar com o Windows/i));
 
     await waitFor(() => {

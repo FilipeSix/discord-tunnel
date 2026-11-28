@@ -1,6 +1,10 @@
 export type TunnelMode = 'quick' | 'wireGuard';
 export type TransportMode = 'proxy' | 'tun';
 
+export interface WireGuardProfile { id: string; label: string }
+export interface ProfileTestResult { profileId: string; latencyMs: number | null; country: string | null; error: string | null }
+export interface HealthSnapshot { status: 'idle' | 'healthy' | 'degraded'; message: string; checkedAt: number | null; consecutiveFailures: number }
+
 export interface AppSettings {
   mode: TunnelMode;
   transport: TransportMode;
@@ -11,6 +15,8 @@ export interface AppSettings {
   autoReconnect: boolean;
   startWithWindows: boolean;
   autoConnectOnStart: boolean;
+  wireguardProfiles?: WireGuardProfile[];
+  selectedWireguardProfileId?: string | null;
 }
 
 export interface QuickServerSummary {
@@ -21,6 +27,9 @@ export interface QuickServerSummary {
   speedMbps: number;
   pingMs: number;
   protocol: string;
+  measuredLatencyMs?: number | null;
+  successfulConnections?: number;
+  coolingDown?: boolean;
 }
 
 export type TunnelState =

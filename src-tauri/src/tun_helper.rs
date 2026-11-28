@@ -183,8 +183,7 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
 
     let cfg_text = serde_json::to_string_pretty(&cfg_json)
         .map_err(|e| format!("Falha ao serializar config TUN: {e}"))?;
-    std::fs::write(&cfg_path, cfg_text)
-        .map_err(|e| format!("Falha ao gravar config TUN: {e}"))?;
+    std::fs::write(&cfg_path, cfg_text).map_err(|e| format!("Falha ao gravar config TUN: {e}"))?;
 
     struct FileGuard(PathBuf);
     impl Drop for FileGuard {

@@ -21,6 +21,14 @@ fn default_true() -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WireGuardProfile {
+    pub id: String,
+    pub label: String,
+    pub encrypted_conf: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AppSettings {
     pub mode: TunnelMode,
     pub transport: TransportMode,
@@ -34,6 +42,10 @@ pub struct AppSettings {
     pub start_with_windows: bool,
     #[serde(default)]
     pub auto_connect_on_start: bool,
+    #[serde(default)]
+    pub wireguard_profiles: Vec<WireGuardProfile>,
+    #[serde(default)]
+    pub selected_wireguard_profile_id: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -48,6 +60,8 @@ impl Default for AppSettings {
             auto_reconnect: true,
             start_with_windows: false,
             auto_connect_on_start: false,
+            wireguard_profiles: Vec::new(),
+            selected_wireguard_profile_id: None,
         }
     }
 }
@@ -98,6 +112,8 @@ mod tests {
             auto_reconnect: false,
             start_with_windows: true,
             auto_connect_on_start: true,
+            wireguard_profiles: Vec::new(),
+            selected_wireguard_profile_id: None,
         };
         save_settings(&path, &updated).expect("save should succeed");
         let loaded = load_settings(&path);

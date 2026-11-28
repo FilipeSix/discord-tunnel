@@ -1,5 +1,7 @@
 # Discord Tunnel Implementation Plan
 
+> **Plano histórico do desenvolvimento inicial.** Os passos e checkboxes abaixo não representam o estado atual das entregas. A implementação atual usa VPNGate/OpenVPN, sing-box 1.14.6 e um helper TUN nativo em Rust, com DPAPI para os perfis salvos. As referências a `warp-plus` foram superadas. Consulte o [estado atual no README](../../../README.md#estado-atual-040) e o código antes de implementar novas mudanças.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Construir um aplicativo desktop Windows (Tauri v2) gratuito e custo-zero que roteia apenas o trÃ¡fego do Discord por um IP fora do Brasil usando modo hÃ­brido (1-clique sem conta via `warp-plus` + importaÃ§Ã£o de `.conf` WireGuard gratuito como Proton VPN Free).

@@ -1,5 +1,7 @@
 # Design: Ferramenta de Split Tunneling Gratuito para Discord (Windows)
 
+> **Documento histórico.** A implementação atual usa VPNGate/OpenVPN no sing-box 1.14.6, com WireGuard opcional. O `warp-plus` e o helper PowerShell não fazem parte da versão atual. O TUN usa um helper Rust elevado com canal local autenticado; o Proxy mantém a porta local durante reconexões. Consulte o [estado atual no README](../../../README.md#estado-atual-040) antes de usar as propostas abaixo como referência de implementação. O teste manual de transmissão não está documentado como concluído neste arquivo.
+
 ## 1. Intenção e Porquê
 
 No Brasil, o compartilhamento de tela no Discord está bloqueado regionalmente. Hoje, os usuários precisam ligar uma VPN no computador inteiro para contornar a restrição, o que dá trabalho para configurar e prejudica o ping em jogos e a navegação normal.
