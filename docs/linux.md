@@ -4,7 +4,7 @@ Esta primeira implementação oferece Proxy leve em Linux x86_64, com VPNGate/Op
 
 ## Arch Linux
 
-Use o Discord instalado nativamente (por exemplo, o pacote `discord` da distribuição). Flatpak, Snap e clientes alternativos ainda não são detectados. Os caminhos pesquisados incluem `/opt/discord/Discord`, `/usr/bin/discord` quando aponta para um binário e os equivalentes PTB/Canary.
+Use o Discord instalado nativamente (por exemplo, o pacote `discord` da distribuição). Flatpak, Snap e clientes alternativos ainda não são detectados. Os caminhos pesquisados incluem `/opt/discord/Discord`, `/usr/share/discord/discord`, `/usr/bin/discord` quando aponta para um binário e os equivalentes PTB/Canary. O app também procura runtimes nas pastas XDG de configuração e dados do Discord, sem seguir links de diretórios e com limites de profundidade e quantidade. Para instalações com bootstrap/atualizador, abra o Discord normalmente uma vez antes de usar o túnel.
 
 Dependências para desenvolvimento:
 
@@ -26,7 +26,7 @@ Para gerar pacotes:
 pnpm tauri build --bundles appimage,deb -- --locked
 ```
 
-O AppImage é a opção de teste para Arch. Se o sistema não tiver FUSE, utilize `APPIMAGE_EXTRACT_AND_RUN=1 ./Discord_Tunnel_0.5.0_amd64.AppImage`, substituindo o nome pelo arquivo gerado. O `.deb` destina-se a sistemas Debian/Ubuntu; não é um pacote Arch.
+O AppImage é a opção de teste para Arch. Se o sistema não tiver FUSE, utilize `APPIMAGE_EXTRACT_AND_RUN=1 ./Discord_Tunnel_0.5.0_amd64.AppImage`, substituindo o nome pelo arquivo gerado. Os pacotes do workflow são compilados em Ubuntu 24.04 e exigem bibliotecas compatíveis. O `.deb` destina-se a sistemas Debian/Ubuntu compatíveis com essa base; não é um pacote Arch.
 
 ## Integração com o desktop
 

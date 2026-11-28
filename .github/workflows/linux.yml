@@ -59,8 +59,13 @@ jobs:
         run: pnpm tauri build --bundles appimage,deb -- --locked
       - name: Smoke test desktop startup
         run: |
+          image=$(find "$PWD/src-tauri/target/release/bundle/appimage" -maxdepth 1 -name '*.AppImage' -print -quit)
+          test -n "$image"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/usr/bin/sing-box
+          squashfs-root/usr/bin/sing-box version
           set +e
-          dbus-run-session -- xvfb-run -a timeout 15s src-tauri/target/release/discord-tunnel > linux-startup.log 2>&1
+          dbus-run-session -- xvfb-run -a timeout 15s "$image" > linux-startup.log 2>&1
           status=$?
           set -e
           cat linux-startup.log

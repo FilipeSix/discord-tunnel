@@ -1,7 +1,7 @@
 {
   "bundle": {
     "targets": ["appimage", "deb"],
-    "category": "Network",
+    "category": "Utility",
     "shortDescription": "Uma rota dedicada ao Discord",
     "linux": {
       "deb": {

@@ -53,6 +53,43 @@ fn executable(path: &Path) -> Option<PathBuf> {
     (meta.is_file() && meta.permissions().mode() & 0o111 != 0).then_some(path)
 }
 
+fn cached_binaries(root: &Path) -> Vec<PathBuf> {
+    let Ok(root) = root.canonicalize() else {
+        return vec![];
+    };
+    let mut pending = vec![(root.clone(), 0)];
+    let mut found = vec![];
+    let mut visited = 0;
+    while let Some((dir, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 1024 {
+                return found;
+            }
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            if kind.is_dir() && depth < 4 {
+                pending.push((entry.path(), depth + 1));
+            }
+            if !kind.is_file() {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+            if !["discord", "discordptb", "discordcanary"].contains(&name.as_str()) {
+                continue;
+            }
+            if let Some(exe) = executable(&entry.path()).filter(|p| p.starts_with(&root)) {
+                found.push(exe);
+            }
+        }
+    }
+    found
+}
+
 pub fn detect_installations() -> Vec<DiscordInstallation> {
     let mut candidates: Vec<(&str, PathBuf)> = [
         ("Discord", "/usr/bin/discord"),
@@ -62,15 +99,29 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
         ("Discord Canary", "/usr/bin/discord-canary"),
         ("Discord Canary", "/opt/discord-canary/DiscordCanary"),
         ("Discord", "/usr/share/discord/Discord"),
+        ("Discord", "/usr/share/discord/discord"),
     ]
     .into_iter()
     .map(|(label, path)| (label, PathBuf::from(path)))
     .collect();
-    if let Some(home) = std::env::var_os("HOME") {
-        candidates.push((
-            "Discord",
-            PathBuf::from(home).join(".local/share/discord/Discord"),
-        ));
+    if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".config"));
+        let data = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+            .unwrap_or_else(|| home.join(".local/share"));
+        for (label, folder) in [
+            ("Discord", "discord"),
+            ("Discord PTB", "discordptb"),
+            ("Discord Canary", "discordcanary"),
+        ] {
+            for root in [config.join(folder), data.join(folder)] {
+                candidates.extend(cached_binaries(&root).into_iter().map(|p| (label, p)));
+            }
+        }
     }
     // Prefer real binaries over distro wrapper scripts, and de-duplicate symlinks.
     let mut seen = HashSet::new();
@@ -141,6 +192,24 @@ pub fn restart_discord(exe: &Path, socks_port: Option<u16>) -> Result<(), String
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cached_runtime_detection_ignores_nonexecutables_and_symlink_escapes() {
+        use std::os::unix::fs::symlink;
+        let root = tempfile::tempdir().unwrap();
+        let version = root.path().join("1.0.0/modules/desktop");
+        std::fs::create_dir_all(&version).unwrap();
+        let binary = version.join("Discord");
+        std::fs::write(&binary, b"\x7fELFtest").unwrap();
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let outside_binary = outside.path().join("Discord");
+        std::fs::write(&outside_binary, b"\x7fELFoutside").unwrap();
+        std::fs::set_permissions(&outside_binary, std::fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(outside.path(), root.path().join("outside")).unwrap();
+        assert_eq!(cached_binaries(root.path()), vec![binary.clone()]);
+        std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(cached_binaries(root.path()).is_empty());
+    }
     #[test]
     fn proxy_arguments_keep_dns_inside_the_proxy() {
         let args = build_proxy_launch_args(10808);
