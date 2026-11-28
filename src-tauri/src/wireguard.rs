@@ -1,0 +1,230 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WireGuardConfig {
+    pub private_key: String,
+    pub addresses: Vec<String>,
+    pub dns: Vec<String>,
+    pub mtu: Option<u16>,
+    pub public_key: String,
+    pub preshared_key: Option<String>,
+    pub endpoint_host: String,
+    pub endpoint_port: u16,
+    pub allowed_ips: Vec<String>,
+    pub persistent_keepalive: Option<u16>,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum WireGuardParseError {
+    #[error("O arquivo WireGuard está vazio.")]
+    EmptyConfig,
+    #[error("Campo obrigatório ausente no arquivo WireGuard: {0}.")]
+    MissingField(&'static str),
+    #[error("Endpoint inválido no arquivo WireGuard: {0}. Esperado host:porta.")]
+    InvalidEndpoint(String),
+    #[error("Porta inválida no Endpoint do WireGuard: {0}.")]
+    InvalidPort(String),
+    #[error("Valor numérico inválido no campo {0}: {1}.")]
+    InvalidNumber(&'static str, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Section {
+    None,
+    Interface,
+    Peer,
+}
+
+fn split_csv(val: &str) -> Vec<String> {
+    val.split(',')
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+fn parse_endpoint(raw: &str) -> Result<(String, u16), WireGuardParseError> {
+    let trimmed = raw.trim();
+    let (host, port_str) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((h, p)) = rest.split_once("]:") else {
+            return Err(WireGuardParseError::InvalidEndpoint(trimmed.to_string()));
+        };
+        (h.trim(), p.trim())
+    } else {
+        let Some((h, p)) = trimmed.rsplit_once(':') else {
+            return Err(WireGuardParseError::InvalidEndpoint(trimmed.to_string()));
+        };
+        if h.contains(':') {
+            return Err(WireGuardParseError::InvalidEndpoint(trimmed.to_string()));
+        }
+        (h.trim(), p.trim())
+    };
+
+    if host.is_empty() {
+        return Err(WireGuardParseError::InvalidEndpoint(trimmed.to_string()));
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| WireGuardParseError::InvalidPort(port_str.to_string()))?;
+    if port == 0 {
+        return Err(WireGuardParseError::InvalidPort(port_str.to_string()));
+    }
+    Ok((host.to_string(), port))
+}
+
+pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardParseError> {
+    let cleaned = content.trim_start_matches('\u{feff}');
+    let mut section = Section::None;
+    let mut saw_any_entry = false;
+
+    let mut private_key: Option<String> = None;
+    let mut addresses: Vec<String> = Vec::new();
+    let mut dns: Vec<String> = Vec::new();
+    let mut mtu: Option<u16> = None;
+
+    let mut public_key: Option<String> = None;
+    let mut preshared_key: Option<String> = None;
+    let mut endpoint: Option<(String, u16)> = None;
+    let mut allowed_ips: Vec<String> = Vec::new();
+    let mut persistent_keepalive: Option<u16> = None;
+
+    for raw_line in cleaned.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            let name = line[1..line.len() - 1].trim().to_ascii_lowercase();
+            section = match name.as_str() {
+                "interface" => Section::Interface,
+                "peer" => Section::Peer,
+                _ => Section::None,
+            };
+            saw_any_entry = true;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        saw_any_entry = true;
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+
+        match section {
+            Section::Interface => match key.as_str() {
+                "privatekey" if !val.is_empty() => private_key = Some(val.to_string()),
+                "address" => addresses.extend(split_csv(val)),
+                "dns" => dns.extend(split_csv(val)),
+                "mtu" if !val.is_empty() => {
+                    let parsed = val
+                        .parse::<u16>()
+                        .map_err(|_| WireGuardParseError::InvalidNumber("MTU", val.to_string()))?;
+                    mtu = Some(parsed);
+                }
+                _ => {}
+            },
+            Section::Peer => match key.as_str() {
+                "publickey" if !val.is_empty() => public_key = Some(val.to_string()),
+                "presharedkey" if !val.is_empty() => preshared_key = Some(val.to_string()),
+                "endpoint" => endpoint = Some(parse_endpoint(val)?),
+                "allowedips" => allowed_ips.extend(split_csv(val)),
+                "persistentkeepalive" if !val.is_empty() => {
+                    let parsed = val.parse::<u16>().map_err(|_| {
+                        WireGuardParseError::InvalidNumber("PersistentKeepalive", val.to_string())
+                    })?;
+                    persistent_keepalive = Some(parsed);
+                }
+                _ => {}
+            },
+            Section::None => {}
+        }
+    }
+
+    if !saw_any_entry {
+        return Err(WireGuardParseError::EmptyConfig);
+    }
+
+    let private_key = private_key.ok_or(WireGuardParseError::MissingField("PrivateKey"))?;
+    if addresses.is_empty() {
+        return Err(WireGuardParseError::MissingField("Address"));
+    }
+    let public_key = public_key.ok_or(WireGuardParseError::MissingField("PublicKey"))?;
+    let (endpoint_host, endpoint_port) =
+        endpoint.ok_or(WireGuardParseError::MissingField("Endpoint"))?;
+
+    if allowed_ips.is_empty() {
+        allowed_ips = vec!["0.0.0.0/0".to_string(), "::/0".to_string()];
+    }
+
+    Ok(WireGuardConfig {
+        private_key,
+        addresses,
+        dns,
+        mtu,
+        public_key,
+        preshared_key,
+        endpoint_host,
+        endpoint_port,
+        allowed_ips,
+        persistent_keepalive,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_proton_free_wireguard_config_with_crlf_and_comments() {
+        let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nPresharedKey = CCCC3333=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 149.40.50.10:51820\r\nPersistentKeepalive = 25\r\n";
+        let cfg = parse_wireguard_conf(raw).expect("valid config");
+        assert_eq!(cfg.private_key, "AAAA1111=");
+        assert_eq!(cfg.addresses, vec!["10.2.0.2/32", "fc00::2/128"]);
+        assert_eq!(cfg.dns, vec!["10.2.0.1"]);
+        assert_eq!(cfg.mtu, Some(1380));
+        assert_eq!(cfg.public_key, "BBBB2222=");
+        assert_eq!(cfg.preshared_key.as_deref(), Some("CCCC3333="));
+        assert_eq!(cfg.endpoint_host, "149.40.50.10");
+        assert_eq!(cfg.endpoint_port, 51820);
+        assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
+        assert_eq!(cfg.persistent_keepalive, Some(25));
+    }
+
+    #[test]
+    fn parses_ipv6_bracketed_endpoint_and_hostname_endpoint_with_defaults() {
+        let v6 = "[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = [2001:db8::1]:51820\n";
+        let cfg6 = parse_wireguard_conf(v6).expect("valid ipv6 endpoint");
+        assert_eq!(cfg6.endpoint_host, "2001:db8::1");
+        assert_eq!(cfg6.endpoint_port, 51820);
+        assert_eq!(cfg6.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
+        assert_eq!(cfg6.persistent_keepalive, None);
+
+        let host = "[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = us-free.example.com:51820\n";
+        let cfgh = parse_wireguard_conf(host).expect("valid hostname endpoint");
+        assert_eq!(cfgh.endpoint_host, "us-free.example.com");
+        assert_eq!(cfgh.endpoint_port, 51820);
+    }
+
+    #[test]
+    fn rejects_empty_and_missing_required_fields_with_portuguese_message() {
+        assert_eq!(parse_wireguard_conf("   \r\n# only comments"), Err(WireGuardParseError::EmptyConfig));
+
+        let missing_pk = "[Interface]\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
+        let err = parse_wireguard_conf(missing_pk).unwrap_err();
+        assert_eq!(err, WireGuardParseError::MissingField("PrivateKey"));
+        assert!(err.to_string().contains("PrivateKey"));
+
+        let bad_ep = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4\n";
+        assert!(matches!(
+            parse_wireguard_conf(bad_ep),
+            Err(WireGuardParseError::InvalidEndpoint(_))
+        ));
+
+        let bad_port = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:abc\n";
+        assert!(matches!(
+            parse_wireguard_conf(bad_port),
+            Err(WireGuardParseError::InvalidPort(_))
+        ));
+    }
+}
