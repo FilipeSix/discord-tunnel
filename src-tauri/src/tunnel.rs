@@ -273,6 +273,16 @@ impl Default for TunnelManager {
     }
 }
 
+fn format_error_chain(err: &dyn std::error::Error) -> String {
+    let mut parts = vec![err.to_string()];
+    let mut cur = err.source();
+    while let Some(src) = cur {
+        parts.push(src.to_string());
+        cur = src.source();
+    }
+    parts.join(" -> ")
+}
+
 impl TunnelManager {
     pub fn new() -> Self {
         Self {
@@ -330,21 +340,42 @@ impl TunnelManager {
         }
 
         let client = reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(35))
             .user_agent("discord-tunnel/0.1")
             .build()
             .map_err(|e| format!("Falha ao preparar cliente HTTP: {e}"))?;
 
-        let body = client
-            .get(VPNGATE_API_URL)
-            .send()
-            .await
-            .map_err(|e| format!("Não foi possível consultar servidores gratuitos (VPNGate): {e}"))?
-            .error_for_status()
-            .map_err(|e| format!("Erro na API do VPNGate: {e}"))?
-            .text()
-            .await
-            .map_err(|e| format!("Falha ao ler lista do VPNGate: {e}"))?;
+        let mut last_err = String::new();
+        let mut body_opt = None;
+        for _ in 0..2 {
+            match client.get(VPNGATE_API_URL).send().await {
+                Ok(resp) => match resp.error_for_status() {
+                    Ok(ok_resp) => match ok_resp.text().await {
+                        Ok(text) => {
+                            body_opt = Some(text);
+                            break;
+                        }
+                        Err(e) => {
+                            last_err = format!(
+                                "Falha ao ler lista do VPNGate: {}",
+                                format_error_chain(&e)
+                            );
+                        }
+                    },
+                    Err(e) => {
+                        last_err = format!("Erro na API do VPNGate: {}", format_error_chain(&e));
+                    }
+                },
+                Err(e) => {
+                    last_err = format!(
+                        "Não foi possível consultar servidores gratuitos (VPNGate): {}",
+                        format_error_chain(&e)
+                    );
+                }
+            }
+        }
+        let body = body_opt.ok_or(last_err)?;
 
         let servers = parse_vpngate_csv(&body);
         if servers.is_empty() {
@@ -853,10 +884,11 @@ async fn resolve_peer_ip(host: &str) -> Result<String, String> {
 }
 
 async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u64), String> {
-    let proxy = reqwest::Proxy::all(format!("socks5h://127.0.0.1:{socks_port}"))
-        .map_err(|e| format!("Falha ao configurar proxy SOCKS5 local: {e}"))?;
+    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{socks_port}"))
+        .map_err(|e| format!("Falha ao configurar proxy local: {e}"))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
+        .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12))
         .user_agent("discord-tunnel/0.1")
         .build()
@@ -865,24 +897,38 @@ async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u6
     let endpoints = ["https://ipinfo.io/json", "https://api.country.is/"];
     let mut last_err = "Sem resposta do servidor de verificação de IP.".to_string();
 
-    for url in endpoints {
-        let start = Instant::now();
-        match client.get(url).send().await {
-            Ok(resp) => {
-                if !resp.status().is_success() {
-                    last_err = format!("Verificador de IP retornou HTTP {}.", resp.status());
-                    continue;
+    // OpenVPN/WireGuard handshake can take 2-5s after sing-box opens the local port.
+    for round in 0..3 {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+        }
+        for url in endpoints {
+            let start = Instant::now();
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    if !resp.status().is_success() {
+                        last_err = format!("Verificador de IP retornou HTTP {}.", resp.status());
+                        continue;
+                    }
+                    match resp.text().await {
+                        Ok(body) => match classify_exit_ip_response(&body) {
+                            Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
+                            Err(ExitIpError::BrazilIp(msg)) => return Err(msg),
+                            Err(ExitIpError::InvalidResponse(msg)) => last_err = msg,
+                        },
+                        Err(e) => {
+                            last_err =
+                                format!("Falha ao ler resposta de IP: {}", format_error_chain(&e));
+                        }
+                    }
                 }
-                match resp.text().await {
-                    Ok(body) => match classify_exit_ip_response(&body) {
-                        Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
-                        Err(ExitIpError::BrazilIp(msg)) => return Err(msg),
-                        Err(ExitIpError::InvalidResponse(msg)) => last_err = msg,
-                    },
-                    Err(e) => last_err = format!("Falha ao ler resposta de IP: {e}"),
+                Err(e) => {
+                    last_err = format!(
+                        "O túnel não respondeu ao teste de conexão: {}",
+                        format_error_chain(&e)
+                    );
                 }
             }
-            Err(e) => last_err = format!("O túnel não respondeu ao teste de conexão: {e}"),
         }
     }
 
@@ -1026,5 +1072,40 @@ mod tests {
             observed.lock().unwrap().as_ref(),
             Some(TunnelState::Error { .. })
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "live network check against vpngate.net TLS"]
+    async fn live_vpngate_fetch_succeeds_with_native_tls() {
+        let manager = TunnelManager::new();
+        let servers = manager
+            .get_vpngate_servers()
+            .await
+            .expect("native-tls must connect to vpngate.net");
+        assert!(!servers.is_empty());
+    }
+
+    #[tokio::test]
+    #[ignore = "live E2E Quick Proxy connect + exit IP verification"]
+    async fn live_quick_proxy_connect_and_disconnect() {
+        let manager = TunnelManager::new();
+        let bins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let rt = tempfile::tempdir().unwrap();
+        let settings = AppSettings::default();
+        let state = manager
+            .connect(&settings, &bins, rt.path(), false, |_| {})
+            .await
+            .expect("live quick proxy connect must succeed");
+        println!("CONNECTED_STATE={state:?}");
+        match state {
+            TunnelState::Connected {
+                country, exit_ip, ..
+            } => {
+                assert_ne!(country, "BR");
+                assert!(!exit_ip.is_empty());
+            }
+            other => panic!("expected Connected, got {other:?}"),
+        }
+        assert_eq!(manager.disconnect().await, TunnelState::Disconnected);
     }
 }
