@@ -52,7 +52,7 @@ Como você deixou a parte técnica em aberto, propus estas escolhas (você pode 
 
 - **Plataforma:** Windows 10/11 (64 bits).
 - **Stack do App:** **Tauri v2 (Rust + React/TypeScript)** — gera um executável leve (~10 MB), tem suporte nativo a *System Tray* e gerenciamento de processos filhos (*sidecar*), e sua máquina já tem o ambiente Tauri/Rust/Node pronto.
-- **Pasta do projeto:** Criar em um diretório novo separado (ex.: `d:\discord-tunnel`) para não misturar com o projeto existente em `d:\myJarvis`.
+- **Pasta do projeto:** Repositório dedicado e isolado para o projeto.
 - **Motor de Rede:** `sing-box.exe` + `wintun.dll` gerenciados como *sidecar* pelo backend Rust.
   - O backend gera o JSON do `sing-box` dinamicamente em tempo de execução:
     - Tráfego de `Discord.exe`, `DiscordPTB.exe`, `DiscordCanary.exe` → enviado ao *outbound* ativo (Modo Rápido ou WireGuard importado).

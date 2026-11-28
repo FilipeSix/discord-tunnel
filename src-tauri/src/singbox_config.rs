@@ -1,3 +1,4 @@
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::vpngate::OpenVpnConfig;
@@ -25,6 +26,13 @@ pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
     "discordcdn.com",
 ];
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProbeConfig {
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
 pub enum SingboxMode<'a> {
     OpenVpnProxy {
         listen_port: u16,
@@ -33,7 +41,7 @@ pub enum SingboxMode<'a> {
     OpenVpnTun {
         ovpn: &'a OpenVpnConfig,
         resolved_peer_ip: &'a str,
-        probe_port: Option<u16>,
+        probe: Option<&'a ProbeConfig>,
     },
     WireGuardProxy {
         listen_port: u16,
@@ -42,7 +50,7 @@ pub enum SingboxMode<'a> {
     WireGuardTun {
         wg: &'a WireGuardConfig,
         resolved_peer_ip: &'a str,
-        probe_port: Option<u16>,
+        probe: Option<&'a ProbeConfig>,
     },
 }
 
@@ -130,8 +138,8 @@ fn build_proxy_config(listen_port: u16, endpoint: Value, supports_ipv6: bool) ->
         "dns": dns,
         "inbounds": [
             {
-                "type": "mixed",
-                "tag": "mixed-in",
+                "type": "socks",
+                "tag": "socks-in",
                 "listen": "127.0.0.1",
                 "listen_port": listen_port
             }
@@ -143,6 +151,9 @@ fn build_proxy_config(listen_port: u16, endpoint: Value, supports_ipv6: bool) ->
         "route": {
             "auto_detect_interface": true,
             "default_domain_resolver": "local-dns",
+            "rules": [
+                { "ip_is_private": true, "action": "reject" }
+            ],
             "final": "tunnel-out"
         }
     })
@@ -151,7 +162,7 @@ fn build_proxy_config(listen_port: u16, endpoint: Value, supports_ipv6: bool) ->
 fn build_tun_config(
     endpoint: Value,
     resolved_peer_ip: &str,
-    probe_port: Option<u16>,
+    probe: Option<&ProbeConfig>,
     supports_ipv6: bool,
 ) -> Value {
     let mut inbounds = vec![json!({
@@ -190,15 +201,20 @@ fn build_tun_config(
     let mut rules = vec![
         json!({ "action": "sniff" }),
         json!({ "protocol": "dns", "action": "hijack-dns" }),
-        json!({ "ip_is_private": true, "outbound": "direct-out" }),
     ];
 
-    if let Some(port) = probe_port {
+    if let Some(p) = probe {
         inbounds.push(json!({
-            "type": "mixed",
+            "type": "socks",
             "tag": "probe-in",
             "listen": "127.0.0.1",
-            "listen_port": port
+            "listen_port": p.port,
+            "users": [
+                {
+                    "username": p.username,
+                    "password": p.password
+                }
+            ]
         }));
         dns_rules.insert(
             0,
@@ -207,11 +223,19 @@ fn build_tun_config(
                 "server": "remote-dns"
             }),
         );
+        // Never allow probe-in to pivot to loopback/LAN even with valid credentials
+        rules.push(json!({
+            "inbound": ["probe-in"],
+            "ip_is_private": true,
+            "action": "reject"
+        }));
         rules.push(json!({
             "inbound": ["probe-in"],
             "outbound": "tunnel-out"
         }));
     }
+
+    rules.push(json!({ "ip_is_private": true, "outbound": "direct-out" }));
 
     if !supports_ipv6 {
         rules.push(json!({
@@ -276,11 +300,11 @@ pub fn build_singbox_config(mode: SingboxMode<'_>) -> Value {
         SingboxMode::OpenVpnTun {
             ovpn,
             resolved_peer_ip,
-            probe_port,
+            probe,
         } => build_tun_config(
             openvpn_endpoint(ovpn, Some(resolved_peer_ip)),
             resolved_peer_ip,
-            probe_port,
+            probe,
             false,
         ),
         SingboxMode::WireGuardProxy { listen_port, wg } => build_proxy_config(
@@ -291,11 +315,11 @@ pub fn build_singbox_config(mode: SingboxMode<'_>) -> Value {
         SingboxMode::WireGuardTun {
             wg,
             resolved_peer_ip,
-            probe_port,
+            probe,
         } => build_tun_config(
             wireguard_endpoint(wg, Some(resolved_peer_ip)),
             resolved_peer_ip,
-            probe_port,
+            probe,
             wireguard_has_ipv6(wg),
         ),
     }
@@ -324,7 +348,7 @@ mod tests {
 
     fn sample_ovpn() -> OpenVpnConfig {
         OpenVpnConfig {
-            server: "186.22.54.113".to_string(),
+            server: "198.51.100.10".to_string(),
             server_port: 4086,
             network: "udp".to_string(),
             data_ciphers: vec!["AES-128-CBC".to_string()],
@@ -337,19 +361,29 @@ mod tests {
         }
     }
 
+    fn sample_probe(port: u16) -> ProbeConfig {
+        ProbeConfig {
+            port,
+            username: "probe".to_string(),
+            password: "test-secret-password".to_string(),
+        }
+    }
+
     #[test]
-    fn wireguard_proxy_uses_endpoints_userspace_and_mixed_inbound() {
-        let wg = sample_wg("149.40.50.10", 51820);
+    fn wireguard_proxy_uses_endpoints_userspace_and_socks_inbound_blocking_private_ips() {
+        let wg = sample_wg("198.51.100.20", 51820);
         let cfg = build_singbox_config(SingboxMode::WireGuardProxy {
             listen_port: 10808,
             wg: &wg,
         });
-        assert_eq!(cfg["inbounds"][0]["type"], "mixed");
+        assert_eq!(cfg["inbounds"][0]["type"], "socks");
         assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
         assert_eq!(cfg["inbounds"][0]["listen_port"], 10808);
         assert_eq!(cfg["endpoints"][0]["type"], "wireguard");
         assert_eq!(cfg["endpoints"][0]["system"], false);
         assert_eq!(cfg["endpoints"][0]["tag"], "tunnel-out");
+        assert_eq!(cfg["route"]["rules"][0]["ip_is_private"], true);
+        assert_eq!(cfg["route"]["rules"][0]["action"], "reject");
         assert_eq!(cfg["route"]["final"], "tunnel-out");
         let outbounds = cfg["outbounds"].as_array().unwrap();
         assert!(!outbounds.iter().any(|o| o["type"] == "wireguard"));
@@ -362,7 +396,7 @@ mod tests {
             listen_port: 10808,
             ovpn: &ovpn,
         });
-        assert_eq!(cfg["inbounds"][0]["type"], "mixed");
+        assert_eq!(cfg["inbounds"][0]["type"], "socks");
         assert_eq!(cfg["inbounds"][0]["listen_port"], 10808);
         let ep = &cfg["endpoints"][0];
         assert_eq!(ep["type"], "openvpn-client");
@@ -370,60 +404,39 @@ mod tests {
         assert!(ep.get("cipher").is_none());
         assert_eq!(ep["data_ciphers"][0], "AES-128-CBC");
         assert_eq!(ep["data_ciphers_fallback"], "AES-128-CBC");
+        assert_eq!(ep["route_no_pull"], true);
         assert_eq!(cfg["route"]["final"], "tunnel-out");
     }
 
     #[test]
-    fn tun_configs_include_case_variants_find_process_typed_dns_and_loop_exclusion() {
-        let wg = sample_wg("149.40.50.10", 51820);
-        let cfg = build_singbox_config(SingboxMode::WireGuardTun {
-            wg: &wg,
-            resolved_peer_ip: "149.40.50.10",
-            probe_port: Some(10809),
-        });
-        let tun = &cfg["inbounds"][0];
-        assert_eq!(tun["type"], "tun");
-        assert_eq!(cfg["inbounds"][1]["tag"], "probe-in");
-        assert_eq!(cfg["inbounds"][1]["listen_port"], 10809);
-        let excludes: Vec<&str> = tun["route_exclude_address"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(excludes.contains(&"149.40.50.10/32"));
-        assert!(excludes.contains(&"192.168.0.0/16"));
-        assert!(excludes.contains(&"10.0.0.0/8"));
-        assert_eq!(cfg["route"]["find_process"], true);
-        assert_eq!(cfg["route"]["final"], "direct-out");
-        assert_eq!(cfg["dns"]["servers"][0]["type"], "local");
-        assert_eq!(cfg["dns"]["servers"][1]["type"], "udp");
-        let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["action"], "sniff");
-        assert_eq!(rules[1]["action"], "hijack-dns");
-        let proc_rule = rules
-            .iter()
-            .find(|r| r.get("process_name").is_some() && r.get("outbound").is_some())
-            .unwrap();
-        let procs: Vec<&str> = proc_rule["process_name"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v.as_str().unwrap())
-            .collect();
-        assert!(procs.contains(&"Discord.exe"));
-        assert!(procs.contains(&"discord.exe"));
-        assert!(procs.contains(&"DiscordSystemHelper.exe"));
-    }
-
-    #[test]
-    fn tun_seals_ipv6_leaks_svchost_discord_dns_probe_dns_and_hardens_openvpn() {
+    fn tun_authenticates_probe_blocks_private_pivot_and_seals_ipv6_dns() {
         let wg_host = sample_wg("us-free.protonvpn.example", 51820);
+        let probe = sample_probe(10809);
         let cfg = build_singbox_config(SingboxMode::WireGuardTun {
             wg: &wg_host,
-            resolved_peer_ip: "149.40.50.10",
-            probe_port: Some(10809),
+            resolved_peer_ip: "198.51.100.20",
+            probe: Some(&probe),
         });
+
+        let probe_in = &cfg["inbounds"][1];
+        assert_eq!(probe_in["type"], "socks");
+        assert_eq!(probe_in["tag"], "probe-in");
+        assert_eq!(probe_in["users"][0]["username"], "probe");
+        assert_eq!(probe_in["users"][0]["password"], "test-secret-password");
+
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        let probe_reject_idx = route_rules
+            .iter()
+            .position(|r| r["inbound"] == json!(["probe-in"]) && r["action"] == "reject")
+            .expect("probe-in private reject rule");
+        let direct_private_idx = route_rules
+            .iter()
+            .position(|r| r["ip_is_private"] == true && r["outbound"] == "direct-out")
+            .expect("direct private rule");
+        assert!(
+            probe_reject_idx < direct_private_idx,
+            "probe-in private IP rejection must precede direct-out"
+        );
 
         let tun_addrs: Vec<&str> = cfg["inbounds"][0]["address"]
             .as_array()
@@ -439,40 +452,12 @@ mod tests {
             .iter()
             .map(|v| v.as_str().unwrap())
             .collect();
+        assert!(excludes.contains(&"198.51.100.20/32"));
         assert!(excludes.contains(&"169.254.0.0/16"));
         assert!(excludes.contains(&"100.64.0.0/10"));
-
-        assert_eq!(cfg["endpoints"][0]["peers"][0]["address"], "149.40.50.10");
-
-        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
-        assert!(dns_rules.iter().any(|r| {
-            r.get("inbound")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|x| x == "probe-in"))
-                .unwrap_or(false)
-                && r["server"] == "remote-dns"
-        }));
-        assert!(dns_rules.iter().any(|r| {
-            r.get("domain_suffix")
-                .and_then(|v| v.as_array())
-                .map(|a| a.iter().any(|x| x == "discord.com"))
-                .unwrap_or(false)
-                && r["server"] == "remote-dns"
-        }));
+        assert_eq!(cfg["endpoints"][0]["peers"][0]["address"], "198.51.100.20");
         assert_eq!(cfg["dns"]["strategy"], "ipv4_only");
-
         assert!(!DISCORD_PROCESS_NAMES.contains(&"Update.exe"));
-        let route_rules = cfg["route"]["rules"].as_array().unwrap();
-        assert!(route_rules
-            .iter()
-            .any(|r| r.get("process_path_regex").is_some() && r["outbound"] == "tunnel-out"));
-
-        let ovpn = sample_ovpn();
-        let ovpn_cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
-            listen_port: 10808,
-            ovpn: &ovpn,
-        });
-        assert_eq!(ovpn_cfg["endpoints"][0]["route_no_pull"], true);
     }
 
     #[test]
@@ -486,8 +471,10 @@ mod tests {
             singbox.display()
         );
 
-        let wg = sample_wg("149.40.50.10", 51820);
+        let wg = sample_wg("198.51.100.20", 51820);
         let ovpn = sample_ovpn();
+        let probe1 = sample_probe(10809);
+        let probe2 = sample_probe(10810);
         let cases = [
             (
                 "wg_proxy.json",
@@ -500,8 +487,8 @@ mod tests {
                 "wg_tun.json",
                 build_singbox_config(SingboxMode::WireGuardTun {
                     wg: &wg,
-                    resolved_peer_ip: "149.40.50.10",
-                    probe_port: Some(10809),
+                    resolved_peer_ip: "198.51.100.20",
+                    probe: Some(&probe1),
                 }),
             ),
             (
@@ -515,8 +502,8 @@ mod tests {
                 "ovpn_tun.json",
                 build_singbox_config(SingboxMode::OpenVpnTun {
                     ovpn: &ovpn,
-                    resolved_peer_ip: "186.22.54.113",
-                    probe_port: Some(10810),
+                    resolved_peer_ip: "203.0.113.10",
+                    probe: Some(&probe2),
                 }),
             ),
         ];

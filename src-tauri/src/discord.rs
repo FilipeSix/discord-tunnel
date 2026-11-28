@@ -1,5 +1,17 @@
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
+use std::os::windows::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+use windows_sys::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    PROCESS_TERMINATE,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -9,11 +21,6 @@ pub struct DiscordInstallation {
     pub exe_path: PathBuf,
     pub running: bool,
 }
-
-use std::os::windows::process::CommandExt;
-use std::process::{Command, Stdio};
-
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 fn parse_app_version(dir_name: &str) -> Option<Vec<u32>> {
     let rest = dir_name.strip_prefix("app-")?;
@@ -56,17 +63,75 @@ pub fn build_proxy_launch_args(socks_port: u16) -> Vec<String> {
     ]
 }
 
-fn is_process_running(exe_name: &str) -> bool {
-    let filter = format!("IMAGENAME eq {exe_name}");
-    let Ok(out) = Command::new("tasklist")
-        .args(["/FI", &filter, "/NH", "/FO", "CSV"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
-        return false;
+fn normalized_path_str(p: &Path) -> String {
+    let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    let s = canonical.to_string_lossy().to_ascii_lowercase();
+    s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+}
+
+fn query_process_image_path(pid: u32) -> Option<PathBuf> {
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let mut buf = vec![0u16; 1024];
+    let mut len = buf.len() as u32;
+    let ok = unsafe { QueryFullProcessImageNameW(handle, 0, buf.as_mut_ptr(), &mut len) };
+    unsafe { CloseHandle(handle) };
+    if ok == 0 || len == 0 {
+        return None;
+    }
+    let os = OsString::from_wide(&buf[..len as usize]);
+    Some(PathBuf::from(os))
+}
+
+/// Enumerates PIDs whose exact image path matches `exe_path` (never relies on CWD or filename-only taskkill).
+fn find_pids_by_exact_path(exe_path: &Path) -> Vec<u32> {
+    let Some(exe_name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+        return Vec::new();
     };
-    let stdout = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
-    stdout.contains(&exe_name.to_ascii_lowercase())
+    let expected_name = exe_name.to_ascii_lowercase();
+    let expected_full = normalized_path_str(exe_path);
+
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+        return Vec::new();
+    }
+
+    let mut pids = Vec::new();
+    let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+    entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+
+    if unsafe { Process32FirstW(snap, &mut entry) } != 0 {
+        loop {
+            let name_len = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let proc_name = OsString::from_wide(&entry.szExeFile[..name_len])
+                .to_string_lossy()
+                .to_ascii_lowercase();
+
+            if proc_name == expected_name {
+                if let Some(full) = query_process_image_path(entry.th32ProcessID) {
+                    if normalized_path_str(&full) == expected_full {
+                        pids.push(entry.th32ProcessID);
+                    }
+                }
+            }
+            if unsafe { Process32NextW(snap, &mut entry) } == 0 {
+                break;
+            }
+        }
+    }
+
+    unsafe { CloseHandle(snap) };
+    pids
+}
+
+fn is_exe_running(exe_path: &Path) -> bool {
+    !find_pids_by_exact_path(exe_path).is_empty()
 }
 
 pub fn detect_installations() -> Vec<DiscordInstallation> {
@@ -84,11 +149,12 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
     for (label, folder, exe_name) in channels {
         let root = base.join(folder);
         if let Some(exe_path) = find_latest_discord_exe(&root, exe_name) {
+            let running = is_exe_running(&exe_path);
             found.push(DiscordInstallation {
                 channel: label.to_string(),
                 exe_name: exe_name.to_string(),
                 exe_path,
-                running: is_process_running(exe_name),
+                running,
             });
         }
     }
@@ -125,25 +191,30 @@ pub fn restart_discord(exe_path: &Path, socks_port: Option<u16>) -> Result<(), S
             exe_path.display()
         ));
     }
-    let exe_name = exe_path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .ok_or_else(|| "Nome do executável do Discord inválido.".to_string())?;
 
-    if is_process_running(exe_name) {
-        let _ = Command::new("taskkill")
-            .args(["/F", "/IM", exe_name])
-            .creation_flags(CREATE_NO_WINDOW)
-            .output();
+    let pids = find_pids_by_exact_path(exe_path);
+    if !pids.is_empty() {
+        for pid in pids {
+            let handle = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+            if !handle.is_null() {
+                unsafe {
+                    let _ = TerminateProcess(handle, 1);
+                    CloseHandle(handle);
+                }
+            }
+        }
 
         wait_until_exited(
-            || is_process_running(exe_name),
+            || is_exe_running(exe_path),
             12,
             std::time::Duration::from_millis(200),
         )?;
     }
 
     let mut cmd = Command::new(exe_path);
+    if let Some(parent) = exe_path.parent() {
+        cmd.current_dir(parent);
+    }
     if let Some(port) = socks_port {
         cmd.args(build_proxy_launch_args(port));
     }
@@ -176,7 +247,6 @@ mod tests {
         std::fs::write(v1.join("Discord.exe"), b"").unwrap();
         std::fs::write(v2.join("Discord.exe"), b"").unwrap();
         std::fs::write(v10.join("Discord.exe"), b"").unwrap();
-        // empty has no Discord.exe and must be ignored; 10000 > 9270 numerically (not lexicographically!)
 
         let found = find_latest_discord_exe(root.path(), "Discord.exe").unwrap();
         assert_eq!(found, v10.join("Discord.exe"));
@@ -216,5 +286,11 @@ mod tests {
             std::time::Duration::from_millis(1),
         )
         .expect("should succeed once process exits");
+    }
+
+    #[test]
+    fn exact_path_lookup_ignores_nonexistent_path() {
+        let bogus = Path::new(r"C:\NonExistentFolder\Discord.exe");
+        assert!(find_pids_by_exact_path(bogus).is_empty());
     }
 }

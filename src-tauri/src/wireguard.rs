@@ -255,7 +255,7 @@ mod tests {
 
     #[test]
     fn parses_proton_free_wireguard_config_with_crlf_and_comments() {
-        let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nPresharedKey = CCCC3333=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 149.40.50.10:51820\r\nPersistentKeepalive = 25\r\n";
+        let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nPresharedKey = CCCC3333=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 198.51.100.10:51820\r\nPersistentKeepalive = 25\r\n";
         let cfg = parse_wireguard_conf(raw).expect("valid config");
         assert_eq!(cfg.private_key, "AAAA1111=");
         assert_eq!(cfg.addresses, vec!["10.2.0.2/32", "fc00::2/128"]);
@@ -263,7 +263,7 @@ mod tests {
         assert_eq!(cfg.mtu, Some(1380));
         assert_eq!(cfg.public_key, "BBBB2222=");
         assert_eq!(cfg.preshared_key.as_deref(), Some("CCCC3333="));
-        assert_eq!(cfg.endpoint_host, "149.40.50.10");
+        assert_eq!(cfg.endpoint_host, "198.51.100.10");
         assert_eq!(cfg.endpoint_port, 51820);
         assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
         assert_eq!(cfg.persistent_keepalive, Some(25));
@@ -311,12 +311,12 @@ mod tests {
 
     #[test]
     fn handles_multiple_peers_inline_comments_bare_address_and_keepalive_off() {
-        let raw = "[Interface] # my interface\nPrivateKey = k1=\nAddress = 10.2.0.2 # bare ipv4\nMTU = 1380 # proton\n[Peer] # primary\nPublicKey = p1=\nPresharedKey = psk1=\nAllowedIPs = 0.0.0.0/0 # all\nEndpoint = 149.40.50.10:51820 # us\nPersistentKeepalive = off\n[Peer] # second peer must not overwrite or merge\nPublicKey = p2=\nAllowedIPs = 10.9.0.0/24\nEndpoint = 198.51.100.2:51820\n";
+        let raw = "[Interface] # my interface\nPrivateKey = k1=\nAddress = 10.2.0.2 # bare ipv4\nMTU = 1380 # proton\n[Peer] # primary\nPublicKey = p1=\nPresharedKey = psk1=\nAllowedIPs = 0.0.0.0/0 # all\nEndpoint = 198.51.100.10:51820 # us\nPersistentKeepalive = off\n[Peer] # second peer must not overwrite or merge\nPublicKey = p2=\nAllowedIPs = 10.9.0.0/24\nEndpoint = 203.0.113.2:51820\n";
         let cfg = parse_wireguard_conf(raw).expect("valid config with inline comments & 2 peers");
         assert_eq!(cfg.addresses, vec!["10.2.0.2/32"]);
         assert_eq!(cfg.public_key, "p1=");
         assert_eq!(cfg.preshared_key.as_deref(), Some("psk1="));
-        assert_eq!(cfg.endpoint_host, "149.40.50.10");
+        assert_eq!(cfg.endpoint_host, "198.51.100.10");
         assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0"]);
         assert_eq!(cfg.persistent_keepalive, None);
     }

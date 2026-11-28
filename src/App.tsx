@@ -21,7 +21,7 @@ const DEFAULT_SETTINGS: AppSettings = {
   transport: 'proxy',
   country: 'AUTO',
   autoRestartDiscord: true,
-  wireguardConfRaw: null,
+  hasWireguardConf: false,
   wireguardLabel: null,
   autoReconnect: true,
   startWithWindows: false,
@@ -96,7 +96,7 @@ export default function App({ api = tauriApi }: AppProps) {
   }
 
   async function handleConnect(rotateServer = false, preferredHostname?: string) {
-    if (settingsRef.current.mode === 'wireGuard' && !settingsRef.current.wireguardConfRaw) {
+    if (settingsRef.current.mode === 'wireGuard' && !settingsRef.current.hasWireguardConf) {
       setWgModalError(null);
       setWgModalOpen(true);
       return;
@@ -212,9 +212,8 @@ export default function App({ api = tauriApi }: AppProps) {
   async function handlePickWireguardFile() {
     setWgModalError(null);
     try {
-      const path = await api.pickWireguardFile();
-      if (!path) return;
-      const saved = await api.importWireguardFile(path);
+      const saved = await api.pickAndImportWireguardFile();
+      if (!saved) return;
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setWgModalOpen(false);

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener};
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::process::CommandExt;
@@ -17,15 +17,19 @@ use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
 
+use crate::dpapi::unprotect_secret;
 use crate::job_object::KillOnCloseJob;
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
-use crate::singbox_config::{build_singbox_config, SingboxMode};
-use crate::vpngate::{parse_vpngate_csv, rank_servers, VpnGateServer};
+use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
+use crate::tun_helper::{elevated_runtime_dir, TunEndpointPayload, TunHelperRequest};
+use crate::vpngate::{is_public_unicast_ip, parse_vpngate_csv, rank_servers, VpnGateServer};
 use crate::wireguard::parse_wireguard_conf;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const VPNGATE_API_URL: &str = "https://www.vpngate.net/api/iphone/";
 const VPNGATE_CACHE_TTL: Duration = Duration::from_secs(180);
+const MAX_VPNGATE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_GEOIP_BYTES: usize = 16 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
@@ -115,9 +119,17 @@ pub fn classify_exit_ip_response(json_body: &str) -> Result<IpCheckResult, ExitI
         .trim()
         .to_ascii_uppercase();
 
-    if ip.is_empty() || country.is_empty() {
+    let parsed_ip: IpAddr = ip.parse().map_err(|_| {
+        ExitIpError::InvalidResponse("IP de saída retornado pelo verificador é inválido.".to_string())
+    })?;
+    if !is_public_unicast_ip(parsed_ip) {
         return Err(ExitIpError::InvalidResponse(
-            "Não foi possível identificar o IP ou país de saída do túnel.".to_string(),
+            "O túnel retornou um IP não público.".to_string(),
+        ));
+    }
+    if country.len() != 2 || !country.bytes().all(|b| b.is_ascii_uppercase()) {
+        return Err(ExitIpError::InvalidResponse(
+            "Código de país inválido na verificação de IP.".to_string(),
         ));
     }
     if country == "BR" {
@@ -139,6 +151,17 @@ pub fn pick_free_loopback_port() -> io::Result<u16> {
     Ok(listener.local_addr()?.port())
 }
 
+pub fn random_hex_token(num_bytes: usize) -> Result<String, String> {
+    let mut buf = vec![0u8; num_bytes];
+    getrandom::getrandom(&mut buf)
+        .map_err(|e| format!("Falha ao gerar token aleatório seguro: {e}"))?;
+    let mut out = String::with_capacity(num_bytes * 2);
+    for b in buf {
+        out.push_str(&format!("{b:02x}"));
+    }
+    Ok(out)
+}
+
 pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
     let Ok(bytes) = std::fs::read(path) else {
         return Vec::new();
@@ -153,6 +176,24 @@ pub fn read_tail_lines(path: &Path, max_lines: usize) -> Vec<String> {
         lines
     } else {
         lines[lines.len() - max_lines..].to_vec()
+    }
+}
+
+pub fn cleanup_stale_runtime_files(runtime_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(runtime_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            let is_stale_config = name.starts_with("config-") && name.ends_with(".json");
+            let is_legacy_script =
+                (name.starts_with("tun-runner-") && name.ends_with(".ps1"))
+                    || (name.starts_with("tun-stop-") && name.ends_with(".flag"));
+            if is_stale_config || is_legacy_script {
+                let _ = std::fs::remove_file(path);
+            }
+        }
     }
 }
 
@@ -202,50 +243,6 @@ fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
 }
 
-fn ps_single_quoted(path: &Path) -> String {
-    let raw = path.to_string_lossy();
-    format!("'{}'", raw.replace('\'', "''"))
-}
-
-pub fn build_tun_runner_script(
-    gui_pid: u32,
-    stop_flag: &Path,
-    singbox: &Path,
-    cfg_path: &Path,
-    workdir: &Path,
-    log_path: &Path,
-) -> String {
-    format!(
-        r#"$ErrorActionPreference = 'Stop'
-$GuiPid = {gui_pid}
-$StopFlag = {stop}
-$Singbox = {singbox}
-$Cfg = {cfg}
-$WorkDir = {workdir}
-$LogFile = {log_file}
-$QuotedCfg = '"' + $Cfg.Replace('"', '\"') + '"'
-$Proc = Start-Process -FilePath $Singbox -ArgumentList @('run', '-c', $QuotedCfg) -WorkingDirectory $WorkDir -RedirectStandardError $LogFile -PassThru -WindowStyle Hidden
-try {{
-    while (-not $Proc.HasExited) {{
-        if (Test-Path -LiteralPath $StopFlag) {{ break }}
-        if (-not (Get-Process -Id $GuiPid -ErrorAction SilentlyContinue)) {{ break }}
-        Start-Sleep -Milliseconds 300
-    }}
-}} finally {{
-    if ($Proc -and -not $Proc.HasExited) {{
-        Stop-Process -Id $Proc.Id -Force -ErrorAction SilentlyContinue
-    }}
-    Remove-Item -LiteralPath $StopFlag -Force -ErrorAction SilentlyContinue
-}}
-"#,
-        stop = ps_single_quoted(stop_flag),
-        singbox = ps_single_quoted(singbox),
-        cfg = ps_single_quoted(cfg_path),
-        workdir = ps_single_quoted(workdir),
-        log_file = ps_single_quoted(log_path),
-    )
-}
-
 struct OwnedWinHandle(HANDLE);
 
 unsafe impl Send for OwnedWinHandle {}
@@ -284,9 +281,8 @@ enum ActiveProcess {
         session_files: Vec<PathBuf>,
     },
     ElevatedTun {
-        stop_flag: PathBuf,
+        ctrl_stream: Option<std::net::TcpStream>,
         process_handle: OwnedWinHandle,
-        session_files: Vec<PathBuf>,
     },
 }
 
@@ -305,16 +301,15 @@ impl ActiveProcess {
                 }
             }
             ActiveProcess::ElevatedTun {
-                stop_flag,
+                ctrl_stream,
                 process_handle,
-                session_files,
             } => {
-                let _ = std::fs::write(&*stop_flag, b"stop");
-                process_handle.wait_ms(4000);
-                let _ = std::fs::remove_file(&*stop_flag);
-                for f in session_files.drain(..) {
-                    let _ = std::fs::remove_file(f);
+                if let Some(mut stream) = ctrl_stream.take() {
+                    let _ = stream.write_all(b"STOP\n");
+                    let _ = stream.flush();
+                    let _ = stream.shutdown(std::net::Shutdown::Both);
                 }
+                process_handle.wait_ms(4000);
             }
         }
     }
@@ -358,9 +353,35 @@ fn format_error_chain(err: &dyn std::error::Error) -> String {
     parts.join(" -> ")
 }
 
+async fn read_response_limited(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<String, String> {
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Falha ao ler resposta HTTP: {}", format_error_chain(&e)))?
+    {
+        if buf.len() + chunk.len() > max_bytes {
+            return Err(format!(
+                "Resposta excedeu o limite seguro de {} KB.",
+                max_bytes / 1024
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|_| "Resposta HTTP não é UTF-8 válido.".to_string())
+}
+
 async fn measure_tcp_ping_ms(host: &str, port: u16) -> Option<u64> {
+    let resolved = resolve_peer_ip(host).await.ok()?;
     let start = Instant::now();
-    let res = tokio::time::timeout(Duration::from_secs(2), TcpStream::connect((host, port))).await;
+    let res = tokio::time::timeout(
+        Duration::from_secs(2),
+        TcpStream::connect((resolved.as_str(), port)),
+    )
+    .await;
     match res {
         Ok(Ok(_stream)) => Some(start.elapsed().as_millis().max(1) as u64),
         _ => None,
@@ -465,7 +486,7 @@ impl TunnelManager {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(35))
-            .user_agent("discord-tunnel/0.1")
+            .user_agent("discord-tunnel/0.3")
             .build()
             .map_err(|e| format!("Falha ao preparar cliente HTTP: {e}"))?;
 
@@ -474,17 +495,12 @@ impl TunnelManager {
         for _ in 0..2 {
             match client.get(VPNGATE_API_URL).send().await {
                 Ok(resp) => match resp.error_for_status() {
-                    Ok(ok_resp) => match ok_resp.text().await {
+                    Ok(ok_resp) => match read_response_limited(ok_resp, MAX_VPNGATE_BYTES).await {
                         Ok(text) => {
                             body_opt = Some(text);
                             break;
                         }
-                        Err(e) => {
-                            last_err = format!(
-                                "Falha ao ler lista do VPNGate: {}",
-                                format_error_chain(&e)
-                            );
-                        }
+                        Err(e) => last_err = format!("Falha ao ler lista do VPNGate: {e}"),
                     },
                     Err(e) => {
                         last_err = format!("Erro na API do VPNGate: {}", format_error_chain(&e));
@@ -638,7 +654,7 @@ impl TunnelManager {
                             .await;
                     } else {
                         let err_state = TunnelState::Error {
-                            message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar servidor ou reconecte.".to_string(),
+                            message: "A conexão com o servidor caiu inesperadamente. Clique em Trocar ou reconecte.".to_string(),
                         };
                         guard.state = err_state.clone();
                         drop(guard);
@@ -758,40 +774,47 @@ impl TunnelManager {
             let port = pick_free_loopback_port()
                 .map_err(|e| format!("Falha ao alocar porta local: {e}"))?;
 
-            let cfg = match settings.transport {
-                TransportMode::Proxy => build_singbox_config(SingboxMode::OpenVpnProxy {
-                    listen_port: port,
-                    ovpn: &server.openvpn,
-                }),
-                TransportMode::Tun => {
-                    let peer_ip = resolve_peer_ip(&server.openvpn.server)
-                        .await
-                        .unwrap_or_else(|_| server.ip.clone());
-                    build_singbox_config(SingboxMode::OpenVpnTun {
+            let launch_res = match settings.transport {
+                TransportMode::Proxy => {
+                    let _ = resolve_peer_ip(&server.openvpn.server).await?;
+                    let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
+                        listen_port: port,
                         ovpn: &server.openvpn,
-                        resolved_peer_ip: &peer_ip,
-                        probe_port: Some(port),
-                    })
+                    });
+                    self.launch_proxy_and_verify(
+                        singbox,
+                        binaries_dir,
+                        runtime_dir,
+                        &cfg,
+                        port,
+                        settings.mode,
+                        &server.hostname,
+                        (&server.openvpn.server, server.openvpn.server_port),
+                        Some(server.ping_ms as u64),
+                        gen,
+                        idx,
+                    )
+                    .await
+                }
+                TransportMode::Tun => {
+                    let peer_ip = resolve_peer_ip(&server.openvpn.server).await?;
+                    self.launch_tun_and_verify(
+                        TunEndpointPayload::OpenVpn {
+                            ovpn: server.openvpn.clone(),
+                        },
+                        &peer_ip,
+                        port,
+                        settings.mode,
+                        &server.hostname,
+                        (&peer_ip, server.openvpn.server_port),
+                        Some(server.ping_ms as u64),
+                        gen,
+                    )
+                    .await
                 }
             };
 
-            match self
-                .launch_and_verify(
-                    singbox,
-                    binaries_dir,
-                    runtime_dir,
-                    &cfg,
-                    port,
-                    settings.mode,
-                    settings.transport,
-                    &server.hostname,
-                    (&server.openvpn.server, server.openvpn.server_port),
-                    Some(server.ping_ms as u64),
-                    gen,
-                    idx,
-                )
-                .await
-            {
+            match launch_res {
                 Ok(connected) => {
                     self.set_state(connected.clone(), on_state).await;
                     return Ok(connected);
@@ -814,11 +837,12 @@ impl TunnelManager {
         gen: u64,
         on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) -> Result<TunnelState, String> {
-        let raw = settings.wireguard_conf_raw.as_deref().ok_or_else(|| {
+        let stored = settings.wireguard_conf_raw.as_deref().ok_or_else(|| {
             "Importe primeiro um arquivo .conf WireGuard (ex.: Proton VPN Free).".to_string()
         })?;
+        let raw = unprotect_secret(stored)?;
 
-        let wg = parse_wireguard_conf(raw).map_err(|e| e.to_string())?;
+        let wg = parse_wireguard_conf(&raw).map_err(|e| e.to_string())?;
         let label = settings
             .wireguard_label
             .clone()
@@ -835,52 +859,57 @@ impl TunnelManager {
         let port = pick_free_loopback_port()
             .map_err(|e| format!("Falha ao alocar porta local: {e}"))?;
 
-        let cfg = match settings.transport {
-            TransportMode::Proxy => build_singbox_config(SingboxMode::WireGuardProxy {
-                listen_port: port,
-                wg: &wg,
-            }),
+        let connected = match settings.transport {
+            TransportMode::Proxy => {
+                let _ = resolve_peer_ip(&wg.endpoint_host).await?;
+                let cfg = build_singbox_config(SingboxMode::WireGuardProxy {
+                    listen_port: port,
+                    wg: &wg,
+                });
+                self.launch_proxy_and_verify(
+                    singbox,
+                    binaries_dir,
+                    runtime_dir,
+                    &cfg,
+                    port,
+                    settings.mode,
+                    &label,
+                    (&wg.endpoint_host, wg.endpoint_port),
+                    None,
+                    gen,
+                    0,
+                )
+                .await?
+            }
             TransportMode::Tun => {
                 let peer_ip = resolve_peer_ip(&wg.endpoint_host).await?;
-                build_singbox_config(SingboxMode::WireGuardTun {
-                    wg: &wg,
-                    resolved_peer_ip: &peer_ip,
-                    probe_port: Some(port),
-                })
+                self.launch_tun_and_verify(
+                    TunEndpointPayload::WireGuard { wg: wg.clone() },
+                    &peer_ip,
+                    port,
+                    settings.mode,
+                    &label,
+                    (&peer_ip, wg.endpoint_port),
+                    None,
+                    gen,
+                )
+                .await?
             }
         };
-
-        let connected = self
-            .launch_and_verify(
-                singbox,
-                binaries_dir,
-                runtime_dir,
-                &cfg,
-                port,
-                settings.mode,
-                settings.transport,
-                &label,
-                (&wg.endpoint_host, wg.endpoint_port),
-                None,
-                gen,
-                0,
-            )
-            .await?;
 
         self.set_state(connected.clone(), on_state).await;
         Ok(connected)
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn launch_and_verify(
+    async fn launch_proxy_and_verify(
         &self,
         singbox: &Path,
         binaries_dir: &Path,
         runtime_dir: &Path,
         cfg: &serde_json::Value,
-        probe_port: u16,
+        socks_port: u16,
         mode: TunnelMode,
-        transport: TransportMode,
         server_name: &str,
         ping_target: (&str, u16),
         reported_ping_ms: Option<u64>,
@@ -913,20 +942,78 @@ impl TunnelManager {
             ));
         }
 
-        let mut active = match transport {
-            TransportMode::Proxy => {
-                spawn_direct_singbox(singbox, binaries_dir, &cfg_path, &log_path)?
-            }
-            TransportMode::Tun => spawn_elevated_tun_singbox(
-                singbox,
-                binaries_dir,
-                runtime_dir,
-                &cfg_path,
-                &log_path,
-                &session_id,
-            )?,
+        let active = spawn_direct_singbox(singbox, binaries_dir, &cfg_path, &log_path)?;
+        self.wait_and_verify_active(
+            active,
+            socks_port,
+            None,
+            mode,
+            TransportMode::Proxy,
+            server_name,
+            ping_target,
+            reported_ping_ms,
+            gen,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn launch_tun_and_verify(
+        &self,
+        endpoint: TunEndpointPayload,
+        resolved_peer_ip: &str,
+        probe_port: u16,
+        mode: TunnelMode,
+        server_name: &str,
+        ping_target: (&str, u16),
+        reported_ping_ms: Option<u64>,
+        gen: u64,
+    ) -> Result<TunnelState, String> {
+        let probe_password = random_hex_token(16)?;
+        let probe = ProbeConfig {
+            port: probe_port,
+            username: "probe".to_string(),
+            password: probe_password,
+        };
+        let req = TunHelperRequest {
+            endpoint,
+            resolved_peer_ip: resolved_peer_ip.to_string(),
+            probe: probe.clone(),
         };
 
+        self.inner.lock().await.last_log_path = Some(elevated_runtime_dir().join("singbox-tun.log"));
+
+        let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
+            .await
+            .map_err(|e| format!("Erro interno ao iniciar helper TUN: {e}"))??;
+
+        self.wait_and_verify_active(
+            active,
+            probe.port,
+            Some((probe.username.as_str(), probe.password.as_str())),
+            mode,
+            TransportMode::Tun,
+            server_name,
+            ping_target,
+            reported_ping_ms,
+            gen,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn wait_and_verify_active(
+        &self,
+        mut active: ActiveProcess,
+        probe_port: u16,
+        probe_auth: Option<(&str, &str)>,
+        mode: TunnelMode,
+        transport: TransportMode,
+        server_name: &str,
+        ping_target: (&str, u16),
+        reported_ping_ms: Option<u64>,
+        gen: u64,
+    ) -> Result<TunnelState, String> {
         let mut ready = false;
         for _ in 0..25 {
             if self.generation.load(Ordering::SeqCst) != gen {
@@ -955,13 +1042,12 @@ impl TunnelManager {
             return Err("Conexão cancelada.".to_string());
         }
 
-        match verify_exit_ip_via_socks5(probe_port).await {
+        match verify_exit_ip_via_socks5(probe_port, probe_auth).await {
             Ok((ip_res, http_latency_ms)) => {
                 if self.generation.load(Ordering::SeqCst) != gen {
                     active.terminate();
                     return Err("Conexão cancelada.".to_string());
                 }
-                // Measure real TCP RTT to the VPN node (or use probe RTT / server ping)
                 let real_latency_ms = measure_tcp_ping_ms(ping_target.0, ping_target.1)
                     .await
                     .or(reported_ping_ms.filter(|&p| p > 0 && p < 900))
@@ -1027,36 +1113,33 @@ fn spawn_direct_singbox(
     })
 }
 
-fn spawn_elevated_tun_singbox(
-    singbox: &Path,
-    binaries_dir: &Path,
-    runtime_dir: &Path,
-    cfg_path: &Path,
-    log_path: &Path,
-    session_id: &str,
-) -> Result<ActiveProcess, String> {
-    let stop_flag = runtime_dir.join(format!("tun-stop-{session_id}.flag"));
-    let _ = std::fs::remove_file(&stop_flag);
-    let runner_script = runtime_dir.join(format!("tun-runner-{session_id}.ps1"));
-    let gui_pid = std::process::id();
+/// Launches `discord-tunnel.exe --tun-helper` elevated via UAC and transfers the validated
+/// endpoint payload over a token-authenticated loopback socket (zero .ps1 files in %APPDATA%).
+fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProcess, String> {
+    let current_exe = std::env::current_exe()
+        .map_err(|e| format!("Não foi possível localizar o executável do app: {e}"))?;
+    let exe_dir = current_exe
+        .parent()
+        .ok_or_else(|| "Diretório do executável inválido.".to_string())?;
 
-    let script = build_tun_runner_script(
-        gui_pid,
-        &stop_flag,
-        singbox,
-        cfg_path,
-        binaries_dir,
-        log_path,
-    );
-    std::fs::write(&runner_script, script)
-        .map_err(|e| format!("Falha ao preparar script TUN elevado: {e}"))?;
+    let ctrl_listener = TcpListener::bind("127.0.0.1:0")
+        .map_err(|e| format!("Falha ao abrir canal local de controle TUN: {e}"))?;
+    let ctrl_port = ctrl_listener
+        .local_addr()
+        .map_err(|e| format!("Falha ao obter porta de controle TUN: {e}"))?
+        .port();
+    ctrl_listener
+        .set_nonblocking(true)
+        .map_err(|e| format!("Falha ao configurar listener TUN: {e}"))?;
+
+    let token = random_hex_token(16)?;
+    let gui_pid = std::process::id();
+    let params_str =
+        format!("--tun-helper --gui-pid {gui_pid} --ctrl-port {ctrl_port} --token {token}");
 
     let verb = to_wide_null("runas");
-    let file = to_wide_null("powershell.exe");
-    let escaped_script = runner_script.to_string_lossy().replace('"', "\\\"");
-    let params_str = format!(
-        "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{escaped_script}\""
-    );
+    let file = to_wide_null(&current_exe.to_string_lossy());
+    let dir = to_wide_null(&exe_dir.to_string_lossy());
     let params = to_wide_null(&params_str);
 
     let mut sei: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
@@ -1065,28 +1148,63 @@ fn spawn_elevated_tun_singbox(
     sei.lpVerb = verb.as_ptr();
     sei.lpFile = file.as_ptr();
     sei.lpParameters = params.as_ptr();
+    sei.lpDirectory = dir.as_ptr();
     sei.nShow = 0;
 
     let ok = unsafe { ShellExecuteExW(&mut sei) };
     if ok == 0 {
-        let _ = std::fs::remove_file(&runner_script);
-        let _ = std::fs::remove_file(cfg_path);
         return Err(
             "Permissão de administrador cancelada. Use o modo Proxy Leve para conectar sem administrador."
                 .to_string(),
         );
     }
 
-    Ok(ActiveProcess::ElevatedTun {
-        stop_flag,
-        process_handle: OwnedWinHandle(sei.hProcess),
-        session_files: vec![cfg_path.to_path_buf(), runner_script],
-    })
+    let process_handle = OwnedWinHandle(sei.hProcess);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let req_json = serde_json::to_string(&req)
+        .map_err(|e| format!("Falha ao serializar requisição TUN: {e}"))?;
+
+    while Instant::now() < deadline {
+        if process_handle.is_signaled() {
+            return Err("O helper TUN elevado encerrou antes de concluir o handshake.".to_string());
+        }
+        match ctrl_listener.accept() {
+            Ok((mut stream, _addr)) => {
+                let _ = stream.set_nonblocking(false);
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                let mut line = String::new();
+                let mut reader = BufReader::new(
+                    stream
+                        .try_clone()
+                        .map_err(|e| format!("Falha ao clonar canal TUN: {e}"))?,
+                );
+                if reader.read_line(&mut line).is_ok() && line.trim() == token {
+                    stream
+                        .write_all(format!("{req_json}\n").as_bytes())
+                        .map_err(|e| format!("Falha ao enviar configuração ao helper TUN: {e}"))?;
+                    let _ = stream.flush();
+                    return Ok(ActiveProcess::ElevatedTun {
+                        ctrl_stream: Some(stream),
+                        process_handle,
+                    });
+                }
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => return Err(format!("Erro no canal de controle TUN: {e}")),
+        }
+    }
+
+    Err("Tempo esgotado aguardando o helper TUN elevado responder.".to_string())
 }
 
 async fn resolve_peer_ip(host: &str) -> Result<String, String> {
-    if host.parse::<IpAddr>().is_ok() {
-        return Ok(host.to_string());
+    if let Ok(ip) = host.parse::<IpAddr>() {
+        if !is_public_unicast_ip(ip) {
+            return Err("O endereço do servidor VPN não pode ser local ou privado.".to_string());
+        }
+        return Ok(ip.to_string());
     }
     let addrs = tokio::net::lookup_host((host, 0))
         .await
@@ -1094,6 +1212,9 @@ async fn resolve_peer_ip(host: &str) -> Result<String, String> {
     let mut fallback: Option<IpAddr> = None;
     for addr in addrs {
         let ip = addr.ip();
+        if !is_public_unicast_ip(ip) {
+            continue;
+        }
         if ip.is_ipv4() {
             return Ok(ip.to_string());
         }
@@ -1103,17 +1224,24 @@ async fn resolve_peer_ip(host: &str) -> Result<String, String> {
     }
     fallback
         .map(|ip| ip.to_string())
-        .ok_or_else(|| format!("Nenhum IP encontrado para o servidor '{host}'."))
+        .ok_or_else(|| format!("Nenhum IP público válido encontrado para o servidor '{host}'."))
 }
 
-async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u64), String> {
-    let proxy = reqwest::Proxy::all(format!("http://127.0.0.1:{socks_port}"))
-        .map_err(|e| format!("Falha ao configurar proxy local: {e}"))?;
+async fn verify_exit_ip_via_socks5(
+    socks_port: u16,
+    auth: Option<(&str, &str)>,
+) -> Result<(IpCheckResult, u64), String> {
+    let proxy_url = match auth {
+        Some((user, pass)) => format!("socks5h://{user}:{pass}@127.0.0.1:{socks_port}"),
+        None => format!("socks5h://127.0.0.1:{socks_port}"),
+    };
+    let proxy = reqwest::Proxy::all(&proxy_url)
+        .map_err(|e| format!("Falha ao configurar proxy SOCKS5 local: {e}"))?;
     let client = reqwest::Client::builder()
         .proxy(proxy)
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(12))
-        .user_agent("discord-tunnel/0.1")
+        .user_agent("discord-tunnel/0.3")
         .build()
         .map_err(|e| format!("Falha ao criar cliente de verificação: {e}"))?;
 
@@ -1132,16 +1260,13 @@ async fn verify_exit_ip_via_socks5(socks_port: u16) -> Result<(IpCheckResult, u6
                         last_err = format!("Verificador de IP retornou HTTP {}.", resp.status());
                         continue;
                     }
-                    match resp.text().await {
+                    match read_response_limited(resp, MAX_GEOIP_BYTES).await {
                         Ok(body) => match classify_exit_ip_response(&body) {
                             Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
                             Err(ExitIpError::BrazilIp(msg)) => return Err(msg),
                             Err(ExitIpError::InvalidResponse(msg)) => last_err = msg,
                         },
-                        Err(e) => {
-                            last_err =
-                                format!("Falha ao ler resposta de IP: {}", format_error_chain(&e));
-                        }
+                        Err(e) => last_err = format!("Falha ao ler resposta de IP: {e}"),
                     }
                 }
                 Err(e) => {
@@ -1162,34 +1287,59 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejects_brazilian_exit_ip_and_accepts_foreign_ip() {
-        let br = r#"{"ip":"200.1.2.3","country":"BR"}"#;
+    fn rejects_brazilian_private_and_malformed_exit_ip_and_accepts_foreign_ip() {
+        let br = r#"{"ip":"192.0.2.3","country":"BR"}"#;
         let err = parse_and_validate_exit_ip(br).unwrap_err();
         assert!(err.contains("Brasil"));
 
-        let br_lower = r#"{"ip":"200.1.2.3","country":"br"}"#;
+        let br_lower = r#"{"ip":"192.0.2.3","country":"br"}"#;
         assert!(parse_and_validate_exit_ip(br_lower).is_err());
 
-        let us = r#"{"ip":"104.28.1.2","country":"US"}"#;
+        assert!(parse_and_validate_exit_ip(r#"{"ip":"127.0.0.1","country":"US"}"#).is_err());
+        assert!(parse_and_validate_exit_ip(r#"{"ip":"not-an-ip","country":"US"}"#).is_err());
+        assert!(parse_and_validate_exit_ip(r#"{"ip":"198.51.100.2","country":"USA"}"#).is_err());
+
+        let us = r#"{"ip":"198.51.100.2","country":"US"}"#;
         let ok = parse_and_validate_exit_ip(us).expect("foreign IP must pass");
         assert_eq!(ok.country, "US");
-        assert_eq!(ok.ip, "104.28.1.2");
+        assert_eq!(ok.ip, "198.51.100.2");
 
         assert!(parse_and_validate_exit_ip("{}").is_err());
     }
 
     #[test]
-    fn picks_available_loopback_port() {
+    fn picks_available_loopback_port_and_generates_random_token() {
         let port = pick_free_loopback_port().expect("free port");
         assert!(port >= 1024);
+        let t1 = random_hex_token(16).unwrap();
+        let t2 = random_hex_token(16).unwrap();
+        assert_eq!(t1.len(), 32);
+        assert_ne!(t1, t2);
+    }
+
+    #[test]
+    fn cleans_up_orphaned_configs_and_legacy_scripts_on_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = dir.path().join("config-1-0.json");
+        let ps1 = dir.path().join("tun-runner-1-0.ps1");
+        let flag = dir.path().join("tun-stop-1-0.flag");
+        let log = dir.path().join("singbox-1-0.log");
+        for f in [&cfg, &ps1, &flag, &log] {
+            std::fs::write(f, "x").unwrap();
+        }
+        cleanup_stale_runtime_files(dir.path());
+        assert!(!cfg.exists());
+        assert!(!ps1.exists());
+        assert!(!flag.exists());
+        assert!(log.exists());
     }
 
     #[test]
     fn tunnel_state_serializes_with_expected_camel_case_contract() {
         let state = TunnelState::Connected {
-            exit_ip: "186.22.54.113".to_string(),
+            exit_ip: "198.51.100.10".to_string(),
             country: "AR".to_string(),
-            server_name: "vpn295622396".to_string(),
+            server_name: "vpn-sample-ar".to_string(),
             latency_ms: 42,
             mode: TunnelMode::Quick,
             transport: TransportMode::Proxy,
@@ -1197,9 +1347,9 @@ mod tests {
         };
         let v = serde_json::to_value(&state).unwrap();
         assert_eq!(v["status"], "connected");
-        assert_eq!(v["exitIp"], "186.22.54.113");
+        assert_eq!(v["exitIp"], "198.51.100.10");
         assert_eq!(v["country"], "AR");
-        assert_eq!(v["serverName"], "vpn295622396");
+        assert_eq!(v["serverName"], "vpn-sample-ar");
         assert_eq!(v["latencyMs"], 42);
         assert_eq!(v["mode"], "quick");
         assert_eq!(v["transport"], "proxy");
@@ -1227,20 +1377,22 @@ mod tests {
     fn prioritizes_explicitly_selected_hostname_in_quick_candidates() {
         let make = |host: &str, cc: &str| VpnGateServer {
             hostname: host.to_string(),
-            ip: "1.2.3.4".to_string(),
+            ip: "198.51.100.10".to_string(),
             ping_ms: 40,
             speed_bps: 100_000_000,
             country_long: cc.to_string(),
             country_short: cc.to_string(),
             openvpn: crate::vpngate::OpenVpnConfig {
-                server: "1.2.3.4".to_string(),
+                server: "198.51.100.10".to_string(),
                 server_port: 443,
                 network: "udp".to_string(),
                 data_ciphers: vec!["AES-128-CBC".to_string()],
                 auth: "SHA1".to_string(),
-                ca_pem: String::new(),
-                client_cert_pem: String::new(),
-                client_key_pem: String::new(),
+                ca_pem: "-----BEGIN CERTIFICATE-----\nA\n-----END CERTIFICATE-----".to_string(),
+                client_cert_pem: "-----BEGIN CERTIFICATE-----\nB\n-----END CERTIFICATE-----"
+                    .to_string(),
+                client_key_pem:
+                    "-----BEGIN RSA PRIVATE KEY-----\nC\n-----END RSA PRIVATE KEY-----".to_string(),
             },
         };
         let ranked = vec![make("ar-1", "AR"), make("us-2", "US"), make("jp-3", "JP")];
@@ -1253,26 +1405,9 @@ mod tests {
     }
 
     #[test]
-    fn tun_runner_script_safely_escapes_spaces_quotes_and_dollar_injection() {
-        let script = build_tun_runner_script(
-            4321,
-            Path::new(r"C:\Users\João Silva\O'Brien $(calc)\stop.flag"),
-            Path::new(r"C:\Program Files\Discord Tunnel\sing-box.exe"),
-            Path::new(r"C:\Users\João Silva\AppData\Roaming\config.json"),
-            Path::new(r"C:\Program Files\Discord Tunnel"),
-            Path::new(r"C:\Users\João Silva\AppData\Roaming\singbox.log"),
-        );
-        assert!(script.contains(r"$StopFlag = 'C:\Users\João Silva\O''Brien $(calc)\stop.flag'"));
-        assert!(script.contains(r"$Cfg = 'C:\Users\João Silva\AppData\Roaming\config.json'"));
-        assert!(script.contains(r"$LogFile = 'C:\Users\João Silva\AppData\Roaming\singbox.log'"));
-        assert!(!script.contains(r#"@("run", "-c", $Cfg)"#));
-        assert!(script.contains(r#"$QuotedCfg = '"' + $Cfg"#));
-    }
-
-    #[test]
     fn classifies_brazil_ip_separately_from_rate_limit_or_invalid_json() {
         assert!(matches!(
-            classify_exit_ip_response(r#"{"ip":"200.1.2.3","country":"BR"}"#),
+            classify_exit_ip_response(r#"{"ip":"192.0.2.3","country":"BR"}"#),
             Err(ExitIpError::BrazilIp(_))
         ));
         assert!(matches!(
@@ -1317,7 +1452,7 @@ mod tests {
                 session_files: Vec::new(),
             });
             guard.state = TunnelState::Connected {
-                exit_ip: "1.2.3.4".to_string(),
+                exit_ip: "198.51.100.4".to_string(),
                 country: "US".to_string(),
                 server_name: "test".to_string(),
                 latency_ms: 10,

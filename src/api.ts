@@ -1,6 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
-import { open } from '@tauri-apps/plugin-dialog';
 import type {
   AppSettings,
   DiscordInstallation,
@@ -13,8 +12,7 @@ export interface TunnelApi {
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
   importWireguardConf: (raw: string, label: string) => Promise<AppSettings>;
-  importWireguardFile: (path: string) => Promise<AppSettings>;
-  pickWireguardFile: () => Promise<string | null>;
+  pickAndImportWireguardFile: () => Promise<AppSettings | null>;
   connect: (rotateServer?: boolean, preferredHostname?: string) => Promise<TunnelState>;
   disconnect: () => Promise<TunnelState>;
   switchCountry: (country: string) => Promise<TunnelState>;
@@ -28,17 +26,22 @@ export interface TunnelApi {
 export const tauriApi: TunnelApi = {
   getState: () => invoke<TunnelState>('get_state'),
   getSettings: () => invoke<AppSettings>('get_settings'),
-  saveSettings: (settings) => invoke<AppSettings>('save_settings', { settings }),
+  saveSettings: (settings) =>
+    invoke<AppSettings>('save_settings', {
+      settings: {
+        mode: settings.mode,
+        transport: settings.transport,
+        country: settings.country,
+        autoRestartDiscord: settings.autoRestartDiscord,
+        autoReconnect: settings.autoReconnect,
+        startWithWindows: settings.startWithWindows,
+        autoConnectOnStart: settings.autoConnectOnStart,
+      },
+    }),
   importWireguardConf: (raw, label) =>
     invoke<AppSettings>('import_wireguard_conf', { raw, label }),
-  importWireguardFile: (path) => invoke<AppSettings>('import_wireguard_file', { path }),
-  pickWireguardFile: async () => {
-    const selected = await open({
-      multiple: false,
-      filters: [{ name: 'WireGuard Config', extensions: ['conf'] }],
-    });
-    return typeof selected === 'string' ? selected : null;
-  },
+  pickAndImportWireguardFile: () =>
+    invoke<AppSettings | null>('pick_and_import_wireguard_file'),
   connect: (rotateServer = false, preferredHostname) =>
     invoke<TunnelState>('connect', {
       rotateServer,

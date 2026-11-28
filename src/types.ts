@@ -6,7 +6,7 @@ export interface AppSettings {
   transport: TransportMode;
   country: string;
   autoRestartDiscord: boolean;
-  wireguardConfRaw: string | null;
+  hasWireguardConf: boolean;
   wireguardLabel: string | null;
   autoReconnect: boolean;
   startWithWindows: boolean;

@@ -2,87 +2,87 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Construir um aplicativo desktop Windows (Tauri v2) gratuito e custo-zero que roteia apenas o tráfego do Discord por um IP fora do Brasil usando modo híbrido (1-clique sem conta via `warp-plus` + importação de `.conf` WireGuard gratuito como Proton VPN Free).
+**Goal:** Construir um aplicativo desktop Windows (Tauri v2) gratuito e custo-zero que roteia apenas o trÃ¡fego do Discord por um IP fora do Brasil usando modo hÃ­brido (1-clique sem conta via `warp-plus` + importaÃ§Ã£o de `.conf` WireGuard gratuito como Proton VPN Free).
 
-**Architecture:** O backend Rust gerencia dois sidecars empacotados — `sing-box` (v1.12+, schema moderno com `endpoints` WireGuard e `dns.servers` tipados) e `warp-plus` (modo `--cfon` Psiphon sobre WARP) — presos a um Win32 Job Object para teardown automático. Por padrão (sujeito à confirmação do Spike na Tarefa 1), o app usa **Transporte Proxy (userspace, sem Admin, zero impacto em jogos)** relançando o `Discord.exe` com `--proxy-server` + `--host-resolver-rules` apontando para o `mixed` inbound local do `sing-box`; opcionalmente oferece **Transporte TUN (`Wintun`, TCP+UDP)** com regras `process_name` e `find_process: true`.
+**Architecture:** O backend Rust gerencia dois sidecars empacotados â€” `sing-box` (v1.12+, schema moderno com `endpoints` WireGuard e `dns.servers` tipados) e `warp-plus` (modo `--cfon` Psiphon sobre WARP) â€” presos a um Win32 Job Object para teardown automÃ¡tico. Por padrÃ£o (sujeito Ã  confirmaÃ§Ã£o do Spike na Tarefa 1), o app usa **Transporte Proxy (userspace, sem Admin, zero impacto em jogos)** relanÃ§ando o `Discord.exe` com `--proxy-server` + `--host-resolver-rules` apontando para o `mixed` inbound local do `sing-box`; opcionalmente oferece **Transporte TUN (`Wintun`, TCP+UDP)** com regras `process_name` e `find_process: true`.
 
 **Tech Stack:** Rust (1.100+, edition 2021), Tauri v2 (`tauri`, `tauri-plugin-dialog`, `tray-icon`), `tokio`, `reqwest` (com feature `socks`), `serde`/`serde_json`, `windows-sys` (Job Object + processos), React 19 + TypeScript + Vite + Vitest, `sing-box` v1.12+, `bepass-org/warp-plus`, `wintun.dll`.
 
-**Spec:** [discord-tunnel-design.md](file:///C:/Users/Filipe/.gemini/antigravity/brain/b02ab4ea-1f82-497d-9745-fdbe726328f1/discord-tunnel-design.md) *(copiada para `d:\discord-tunnel\docs\superpowers\specs\2026-11-28-discord-tunnel-design.md` na Tarefa 1)*.
+**Spec:** [2026-11-28-discord-tunnel-design.md](../specs/2026-11-28-discord-tunnel-design.md)
 
 ## Global Constraints
 
 - Plataforma alvo v1: Windows 10/11 x64 (`x86_64-pc-windows-msvc`).
-- Novo repositório isolado em `d:\discord-tunnel` — nunca modificar arquivos em `d:\myJarvis`.
-- Custo zero: nenhum servidor próprio, nenhuma API paga, nenhuma conta obrigatória no Modo Rápido.
-- No Windows PowerShell deste ambiente, executar `pnpm.cmd` / `npm.cmd` (política de execução bloqueia `.ps1` globais).
-- Schema `sing-box` v1.12+: WireGuard sempre em top-level `endpoints` (nunca em `outbounds`), `dns.servers` sempre com campo `type` explícito, e `route.rules` usando `{ "action": "sniff" }` antes de `{ "protocol": "dns", "action": "hijack-dns" }`.
-- Todos os textos voltados ao usuário na interface e mensagens de erro devem estar em português (pt-BR).
+- RepositÃ³rio isolado para o projeto `discord-tunnel`.
+- Custo zero: nenhum servidor prÃ³prio, nenhuma API paga, nenhuma conta obrigatÃ³ria no Modo RÃ¡pido.
+- No Windows PowerShell deste ambiente, executar `pnpm.cmd` / `npm.cmd` (polÃ­tica de execuÃ§Ã£o bloqueia `.ps1` globais).
+- Schema `sing-box` v1.12+: WireGuard sempre em top-level `endpoints` (nunca em `outbounds`), `dns.servers` sempre com campo `type` explÃ­cito, e `route.rules` usando `{ "action": "sniff" }` antes de `{ "protocol": "dns", "action": "hijack-dns" }`.
+- Todos os textos voltados ao usuÃ¡rio na interface e mensagens de erro devem estar em portuguÃªs (pt-BR).
 
 ## Review Focus
 
-1. **Arquivos `.conf` WireGuard malformados ou com variações reais (Proton VPN Free):** comentários `#`, quebras CRLF (`\r\n`), `Address` dual-stack (`IPv4/32, IPv6/128`), `Endpoint` com hostname ou `[IPv6]:porta`, campos extras (`DNS`, `MTU`, `PresharedKey`) e campos obrigatórios ausentes -> parser deve aceitar variações válidas e retornar erro claro em pt-BR sem pânico (pinado na Tarefa 2).
-2. **Loop de roteamento ou vazamento de case em `process_name` no modo TUN:** omitir o IP do servidor WireGuard ou faixas RFC1918 em `route_exclude_address`, ou usar só `"discord.exe"` em minúsculas (no Windows `sing-box` é case-sensitive) -> gerador deve incluir todas as variantes exatas de processo do Discord, `find_process: true`, RFC1918 e `/32` do peer (pinado na Tarefa 3).
-3. **Múltiplos processos `Discord.exe` e múltiplas pastas `app-1.0.xxxx`:** o Discord roda 5+ processos simultâneos e mantém versões antigas em `%LocalAppData%\Discord\app-*` -> resolvedor deve escolher a maior versão semver contendo `Discord.exe` válido, construir argumentos exatos de proxy e reportar ausência sem falhar (pinado na Tarefa 4).
-4. **Processos sidecar órfãos após crash da GUI:** se a janela fechar abruptamente, `sing-box.exe` ou `warp-plus.exe` não podem ficar presos na porta ou segurando `Wintun` -> processos filhos são atribuídos a um Win32 Job Object com `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (pinado na Tarefa 5).
-5. **IP de saída ainda no Brasil (`BR`) ou timeout do `warp-plus` no Modo Rápido:** `warp-plus` pode falhar no bootstrap ou sair com IP `BR` -> supervisor deve validar o IP/país através do proxy SOCKS5 com timeout limitado, rejeitar `country == "BR"` e encerrar os sidecars antes de reportar erro acionável (pinado na Tarefa 5).
+1. **Arquivos `.conf` WireGuard malformados ou com variaÃ§Ãµes reais (Proton VPN Free):** comentÃ¡rios `#`, quebras CRLF (`\r\n`), `Address` dual-stack (`IPv4/32, IPv6/128`), `Endpoint` com hostname ou `[IPv6]:porta`, campos extras (`DNS`, `MTU`, `PresharedKey`) e campos obrigatÃ³rios ausentes -> parser deve aceitar variaÃ§Ãµes vÃ¡lidas e retornar erro claro em pt-BR sem pÃ¢nico (pinado na Tarefa 2).
+2. **Loop de roteamento ou vazamento de case em `process_name` no modo TUN:** omitir o IP do servidor WireGuard ou faixas RFC1918 em `route_exclude_address`, ou usar sÃ³ `"discord.exe"` em minÃºsculas (no Windows `sing-box` Ã© case-sensitive) -> gerador deve incluir todas as variantes exatas de processo do Discord, `find_process: true`, RFC1918 e `/32` do peer (pinado na Tarefa 3).
+3. **MÃºltiplos processos `Discord.exe` e mÃºltiplas pastas `app-1.0.xxxx`:** o Discord roda 5+ processos simultÃ¢neos e mantÃ©m versÃµes antigas em `%LocalAppData%\Discord\app-*` -> resolvedor deve escolher a maior versÃ£o semver contendo `Discord.exe` vÃ¡lido, construir argumentos exatos de proxy e reportar ausÃªncia sem falhar (pinado na Tarefa 4).
+4. **Processos sidecar Ã³rfÃ£os apÃ³s crash da GUI:** se a janela fechar abruptamente, `sing-box.exe` ou `warp-plus.exe` nÃ£o podem ficar presos na porta ou segurando `Wintun` -> processos filhos sÃ£o atribuÃ­dos a um Win32 Job Object com `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (pinado na Tarefa 5).
+5. **IP de saÃ­da ainda no Brasil (`BR`) ou timeout do `warp-plus` no Modo RÃ¡pido:** `warp-plus` pode falhar no bootstrap ou sair com IP `BR` -> supervisor deve validar o IP/paÃ­s atravÃ©s do proxy SOCKS5 com timeout limitado, rejeitar `country == "BR"` e encerrar os sidecars antes de reportar erro acionÃ¡vel (pinado na Tarefa 5).
 
 ---
 
 ## File Structure
 
-- `d:\discord-tunnel\scripts\download-sidecars.ps1` — baixa binários `sing-box`, `warp-plus` e `wintun.dll` para `src-tauri\binaries\`.
-- `d:\discord-tunnel\scripts\spike-proxy-test.ps1` — executa o Spike empírico de 5 minutos (proxy SOCKS5 + `--proxy-server` no Discord).
-- `d:\discord-tunnel\src-tauri\src\wireguard.rs` — parser e validador de `.conf` WireGuard.
-- `d:\discord-tunnel\src-tauri\src\singbox_config.rs` — gerador puro de JSON `sing-box` v1.12+ (Modos Proxy Rápido, Proxy WireGuard e TUN WireGuard).
-- `d:\discord-tunnel\src-tauri\src\settings.rs` — persistência atômica de preferências em `%APPDATA%\discord-tunnel\settings.json`.
-- `d:\discord-tunnel\src-tauri\src\discord.rs` — descoberta de instalações Discord/PTB/Canary, encerramento limpo e relançamento com flags Electron.
-- `d:\discord-tunnel\src-tauri\src\job_object.rs` — wrapper seguro Win32 Job Object (`KILL_ON_JOB_CLOSE`).
-- `d:\discord-tunnel\src-tauri\src\tunnel.rs` — máquina de estados do túnel, ciclo de vida de sidecars, preflight `sing-box check` e verificação de IP/país via SOCKS5.
-- `d:\discord-tunnel\src-tauri\src\lib.rs` & `main.rs` — comandos Tauri v2, eventos de estado, System Tray e elevação opcional para modo TUN.
-- `d:\discord-tunnel\src\types.ts` & `src\api.ts` — contratos TypeScript dos comandos e eventos Tauri.
-- `d:\discord-tunnel\src\App.tsx` + `src\components\ModeTabs.tsx` + `src\components\StatusPanel.tsx` + `src\components\WireGuardModal.tsx` — interface minimalista de tela única + onboarding do Proton Free.
+- `scripts\download-sidecars.ps1` â€” baixa binÃ¡rios `sing-box`, `warp-plus` e `wintun.dll` para `src-tauri\binaries\`.
+- `scripts\spike-proxy-test.ps1` â€” executa o Spike empÃ­rico de 5 minutos (proxy SOCKS5 + `--proxy-server` no Discord).
+- `src-tauri\src\wireguard.rs` â€” parser e validador de `.conf` WireGuard.
+- `src-tauri\src\singbox_config.rs` â€” gerador puro de JSON `sing-box` v1.12+ (Modos Proxy RÃ¡pido, Proxy WireGuard e TUN WireGuard).
+- `src-tauri\src\settings.rs` â€” persistÃªncia atÃ´mica de preferÃªncias em `%APPDATA%\discord-tunnel\settings.json`.
+- `src-tauri\src\discord.rs` â€” descoberta de instalaÃ§Ãµes Discord/PTB/Canary, encerramento limpo e relanÃ§amento com flags Electron.
+- `src-tauri\src\job_object.rs` â€” wrapper seguro Win32 Job Object (`KILL_ON_JOB_CLOSE`).
+- `src-tauri\src\tunnel.rs` â€” mÃ¡quina de estados do tÃºnel, ciclo de vida de sidecars, preflight `sing-box check` e verificaÃ§Ã£o de IP/paÃ­s via SOCKS5.
+- `src-tauri\src\lib.rs` & `main.rs` â€” comandos Tauri v2, eventos de estado, System Tray e elevaÃ§Ã£o opcional para modo TUN.
+- `src\types.ts` & `src\api.ts` â€” contratos TypeScript dos comandos e eventos Tauri.
+- `src\App.tsx` + `src\components\ModeTabs.tsx` + `src\components\StatusPanel.tsx` + `src\components\WireGuardModal.tsx` â€” interface minimalista de tela Ãºnica + onboarding do Proton Free.
 
 ---
 
 ### Task 1: Project Scaffold, Sidecar Bootstrap & Empirical Discord Spike
 
 **Files:**
-- Create: `d:\discord-tunnel\package.json`, `tsconfig.json`, `vite.config.ts`, `vitest.config.ts`, `index.html`, `src\main.tsx`, `src\App.tsx`
-- Create: `d:\discord-tunnel\src-tauri\Cargo.toml`, `build.rs`, `tauri.conf.json`, `capabilities\default.json`, `src\main.rs`, `src\lib.rs`
-- Create: `d:\discord-tunnel\scripts\download-sidecars.ps1`
-- Create: `d:\discord-tunnel\scripts\spike-proxy-test.ps1`
-- Create: `d:\discord-tunnel\docs\superpowers\specs\2026-11-28-discord-tunnel-design.md`
-- Create: `d:\discord-tunnel\docs\superpowers\plans\2026-11-28-discord-tunnel-plan.md`
+- Create: `package.json`, `tsconfig.json`, `vite.config.ts`, `vitest.config.ts`, `index.html`, `src\main.tsx`, `src\App.tsx`
+- Create: `src-tauri\Cargo.toml`, `build.rs`, `tauri.conf.json`, `capabilities\default.json`, `src\main.rs`, `src\lib.rs`
+- Create: `scripts\download-sidecars.ps1`
+- Create: `scripts\spike-proxy-test.ps1`
+- Create: `docs\superpowers\specs\2026-11-28-discord-tunnel-design.md`
+- Create: `docs\superpowers\plans\2026-11-28-discord-tunnel-plan.md`
 
 **Interfaces:**
-- Produces: repositório git inicializado em `d:\discord-tunnel` com `cargo test` e `pnpm.cmd test` verdes, sidecars presentes em `src-tauri\binaries\sing-box-x86_64-pc-windows-msvc.exe`, `src-tauri\binaries\warp-plus-x86_64-pc-windows-msvc.exe` e `src-tauri\binaries\wintun.dll`, e resultado documentado do Spike (`default_transport = Proxy | Tun`).
+- Produces: repositÃ³rio git inicializado em `<repo-root>` com `cargo test` e `pnpm.cmd test` verdes, sidecars presentes em `src-tauri\binaries\sing-box-x86_64-pc-windows-msvc.exe`, `src-tauri\binaries\warp-plus-x86_64-pc-windows-msvc.exe` e `src-tauri\binaries\wintun.dll`, e resultado documentado do Spike (`default_transport = Proxy | Tun`).
 
-- [ ] **Step 1: Inicializar repositório e scaffold mínimo Tauri v2 + React + Vitest em `d:\discord-tunnel`**
+- [ ] **Step 1: Inicializar repositÃ³rio e scaffold mÃ­nimo Tauri v2 + React + Vitest em `<repo-root>`**
 
-Criar `d:\discord-tunnel` com `git init`, `.gitignore` (ignorando `node_modules/`, `dist/`, `src-tauri/target/`, `src-tauri/binaries/*.exe`, `src-tauri/binaries/*.dll`), copiar spec e plano para `docs\superpowers\`, e configurar `package.json` (`react`, `react-dom`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `vitest`, `@testing-library/react`, `@testing-library/jest-dom`, `jsdom`, `vite`, `typescript`) e `src-tauri\Cargo.toml` (`tauri = { version = "2", features = ["tray-icon"] }`, `tauri-plugin-dialog = "2"`, `serde`, `serde_json`, `tokio = { version = "1", features = ["full"] }`, `reqwest = { version = "0.12", features = ["json", "socks", "rustls-tls"], default-features = false }`, `thiserror = "2"`, `windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }`).
+Criar `<repo-root>` com `git init`, `.gitignore` (ignorando `node_modules/`, `dist/`, `src-tauri/target/`, `src-tauri/binaries/*.exe`, `src-tauri/binaries/*.dll`), copiar spec e plano para `docs\superpowers\`, e configurar `package.json` (`react`, `react-dom`, `@tauri-apps/api`, `@tauri-apps/plugin-dialog`, `vitest`, `@testing-library/react`, `@testing-library/jest-dom`, `jsdom`, `vite`, `typescript`) e `src-tauri\Cargo.toml` (`tauri = { version = "2", features = ["tray-icon"] }`, `tauri-plugin-dialog = "2"`, `serde`, `serde_json`, `tokio = { version = "1", features = ["full"] }`, `reqwest = { version = "0.12", features = ["json", "socks", "rustls-tls"], default-features = false }`, `thiserror = "2"`, `windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_UI_Shell"] }`).
 
-- [ ] **Step 2: Instalar dependências e validar toolchain vazia**
+- [ ] **Step 2: Instalar dependÃªncias e validar toolchain vazia**
 
-Run: `cd d:\discord-tunnel; pnpm.cmd install; cargo check --manifest-path src-tauri\Cargo.toml`
-Expected: `pnpm.cmd install` termina com código 0 e `cargo check` compila sem erros.
+Run: `cd <repo-root>; pnpm.cmd install; cargo check --manifest-path src-tauri\Cargo.toml`
+Expected: `pnpm.cmd install` termina com cÃ³digo 0 e `cargo check` compila sem erros.
 
 - [ ] **Step 3: Criar `scripts\download-sidecars.ps1` e baixar sidecars**
 
-O script consulta as releases oficiais no GitHub (`SagerNet/sing-box` windows-amd64, `bepass-org/warp-plus` windows-amd64, e `wintun.net` `wintun-0.14.1.zip` `amd64/wintun.dll`), extrai os binários e salva em `src-tauri\binaries\` com os nomes com target triple exigidos pelo Tauri (`sing-box-x86_64-pc-windows-msvc.exe`, `warp-plus-x86_64-pc-windows-msvc.exe`, `wintun.dll`).
+O script consulta as releases oficiais no GitHub (`SagerNet/sing-box` windows-amd64, `bepass-org/warp-plus` windows-amd64, e `wintun.net` `wintun-0.14.1.zip` `amd64/wintun.dll`), extrai os binÃ¡rios e salva em `src-tauri\binaries\` com os nomes com target triple exigidos pelo Tauri (`sing-box-x86_64-pc-windows-msvc.exe`, `warp-plus-x86_64-pc-windows-msvc.exe`, `wintun.dll`).
 
-Run: `powershell -ExecutionPolicy Bypass -File d:\discord-tunnel\scripts\download-sidecars.ps1`
+Run: `powershell -ExecutionPolicy Bypass -File scripts\download-sidecars.ps1`
 Expected: os 3 arquivos existem em `src-tauri\binaries\`, e `.\src-tauri\binaries\sing-box-x86_64-pc-windows-msvc.exe version` imprime `sing-box version 1.12` ou superior.
 
-- [ ] **Step 4: Criar e executar o Spike empírico (`scripts\spike-proxy-test.ps1`)**
+- [ ] **Step 4: Criar e executar o Spike empÃ­rico (`scripts\spike-proxy-test.ps1`)**
 
-O script inicia `warp-plus --cfon --country US -b 127.0.0.1:10808`, confirma via `curl.exe --socks5-hostname 127.0.0.1:10808 https://ipinfo.io/json` que `country` != `"BR"`, encerra o Discord atual e relança o `Discord.exe` com `--proxy-server="socks5://127.0.0.1:10808" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. Pedir ao usuário para abrir uma call e testar o botão de compartilhar tela por 10 segundos.
-- Registrar o resultado do Spike no topo de `docs\superpowers\specs\2026-11-28-discord-tunnel-design.md`: se o botão liberar e transmitir tela -> `TransportMode::Proxy` é o padrão; se o vídeo travar/bloquear em UDP -> `TransportMode::Tun` (com WireGuard) vira o padrão.
+O script inicia `warp-plus --cfon --country US -b 127.0.0.1:10808`, confirma via `curl.exe --socks5-hostname 127.0.0.1:10808 https://ipinfo.io/json` que `country` != `"BR"`, encerra o Discord atual e relanÃ§a o `Discord.exe` com `--proxy-server="socks5://127.0.0.1:10808" --host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`. Pedir ao usuÃ¡rio para abrir uma call e testar o botÃ£o de compartilhar tela por 10 segundos.
+- Registrar o resultado do Spike no topo de `docs\superpowers\specs\2026-11-28-discord-tunnel-design.md`: se o botÃ£o liberar e transmitir tela -> `TransportMode::Proxy` Ã© o padrÃ£o; se o vÃ­deo travar/bloquear em UDP -> `TransportMode::Tun` (com WireGuard) vira o padrÃ£o.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add .gitignore package.json pnpm-lock.yaml tsconfig.json vite.config.ts vitest.config.ts index.html src src-tauri scripts docs
 git commit -m "chore: scaffold tauri project, sidecar bootstrap, and spike script"
 ```
@@ -92,8 +92,8 @@ git commit -m "chore: scaffold tauri project, sidecar bootstrap, and spike scrip
 ### Task 2: WireGuard `.conf` Parser & Validator
 
 **Files:**
-- Create: `d:\discord-tunnel\src-tauri\src\wireguard.rs`
-- Modify: `d:\discord-tunnel\src-tauri\src\lib.rs` (exportar `pub mod wireguard;`)
+- Create: `src-tauri\src\wireguard.rs`
+- Modify: `src-tauri\src\lib.rs` (exportar `pub mod wireguard;`)
 
 **Interfaces:**
 - Produces:
@@ -106,14 +106,14 @@ git commit -m "chore: scaffold tauri project, sidecar bootstrap, and spike scrip
 ```rust
 #[test]
 fn parses_proton_free_wireguard_config_with_crlf_and_comments() {
-    let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 149.40.50.10:51820\r\n";
+    let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 198.51.100.10:51820\r\n";
     let cfg = parse_wireguard_conf(raw).expect("valid config");
     assert_eq!(cfg.private_key, "AAAA1111=");
     assert_eq!(cfg.addresses, vec!["10.2.0.2/32", "fc00::2/128"]);
     assert_eq!(cfg.dns, vec!["10.2.0.1"]);
     assert_eq!(cfg.mtu, Some(1380));
     assert_eq!(cfg.public_key, "BBBB2222=");
-    assert_eq!(cfg.endpoint_host, "149.40.50.10");
+    assert_eq!(cfg.endpoint_host, "198.51.100.10");
     assert_eq!(cfg.endpoint_port, 51820);
     assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
     assert_eq!(cfg.persistent_keepalive, None);
@@ -146,22 +146,22 @@ fn rejects_missing_required_fields_with_portuguese_message() {
 
 - [ ] **Step 2: Rodar os testes para confirmar a falha**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml wireguard`
-Expected: FAIL (função/tipos não implementados).
+Run: `cargo test --manifest-path src-tauri\Cargo.toml wireguard`
+Expected: FAIL (funÃ§Ã£o/tipos nÃ£o implementados).
 
 - [ ] **Step 3: Implementar `parse_wireguard_conf` e tipos em `src-tauri\src\wireguard.rs`**
 
-Parse linha a linha (ignorando linhas vazias e comentários `#` ou `;`), rastreando seção atual `[Interface]` / `[Peer]` (case-insensitive), dividindo apenas no primeiro `=` (chaves base64 terminam em `=`), separando listas por vírgula com trim, suportando `Endpoint` em `host:port`, `ipv4:port` e `[ipv6]:port`, preenchendo `allowed_ips` default `["0.0.0.0/0", "::/0"]` quando omitido, e retornando erros legíveis em pt-BR via `thiserror`.
+Parse linha a linha (ignorando linhas vazias e comentÃ¡rios `#` ou `;`), rastreando seÃ§Ã£o atual `[Interface]` / `[Peer]` (case-insensitive), dividindo apenas no primeiro `=` (chaves base64 terminam em `=`), separando listas por vÃ­rgula com trim, suportando `Endpoint` em `host:port`, `ipv4:port` e `[ipv6]:port`, preenchendo `allowed_ips` default `["0.0.0.0/0", "::/0"]` quando omitido, e retornando erros legÃ­veis em pt-BR via `thiserror`.
 
 - [ ] **Step 4: Rodar os testes para verificar que passam**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml wireguard`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml wireguard`
 Expected: PASS (todos os testes de `wireguard` verdes).
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src-tauri\src\wireguard.rs src-tauri\src\lib.rs
 git commit -m "feat: add WireGuard .conf parser and validator"
 ```
@@ -171,8 +171,8 @@ git commit -m "feat: add WireGuard .conf parser and validator"
 ### Task 3: `sing-box` v1.12+ Config Generator
 
 **Files:**
-- Create: `d:\discord-tunnel\src-tauri\src\singbox_config.rs`
-- Modify: `d:\discord-tunnel\src-tauri\src\lib.rs` (exportar `pub mod singbox_config;`)
+- Create: `src-tauri\src\singbox_config.rs`
+- Modify: `src-tauri\src\lib.rs` (exportar `pub mod singbox_config;`)
 
 **Interfaces:**
 - Consumes: `crate::wireguard::WireGuardConfig`
@@ -186,7 +186,7 @@ git commit -m "feat: add WireGuard .conf parser and validator"
 ```rust
 #[test]
 fn wireguard_proxy_uses_endpoints_userspace_and_mixed_inbound() {
-    let wg = sample_wg("149.40.50.10", 51820);
+    let wg = sample_wg("198.51.100.10", 51820);
     let cfg = build_singbox_config(SingboxMode::WireGuardProxy { listen_port: 10808, wg: &wg });
     assert_eq!(cfg["inbounds"][0]["type"], "mixed");
     assert_eq!(cfg["inbounds"][0]["listen"], "127.0.0.1");
@@ -212,12 +212,12 @@ fn quick_proxy_chains_to_local_warp_socks5() {
 
 #[test]
 fn wireguard_tun_includes_case_variants_find_process_typed_dns_and_loop_exclusion() {
-    let wg = sample_wg("149.40.50.10", 51820);
-    let cfg = build_singbox_config(SingboxMode::WireGuardTun { wg: &wg, resolved_peer_ip: "149.40.50.10" });
+    let wg = sample_wg("198.51.100.10", 51820);
+    let cfg = build_singbox_config(SingboxMode::WireGuardTun { wg: &wg, resolved_peer_ip: "198.51.100.10" });
     let tun = &cfg["inbounds"][0];
     assert_eq!(tun["type"], "tun");
     let excludes: Vec<&str> = tun["route_exclude_address"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
-    assert!(excludes.contains(&"149.40.50.10/32"));
+    assert!(excludes.contains(&"198.51.100.10/32"));
     assert!(excludes.contains(&"192.168.0.0/16"));
     assert!(excludes.contains(&"10.0.0.0/8"));
     assert_eq!(cfg["route"]["find_process"], true);
@@ -236,13 +236,13 @@ fn wireguard_tun_includes_case_variants_find_process_typed_dns_and_loop_exclusio
 
 #[test]
 fn generated_configs_pass_real_singbox_check_binary() {
-    // Executa `sing-box check -c <temp.json>` contra os 3 modos gerados usando o binário em binaries/
+    // Executa `sing-box check -c <temp.json>` contra os 3 modos gerados usando o binÃ¡rio em binaries/
 }
 ```
 
 - [ ] **Step 2: Rodar os testes para confirmar a falha**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml singbox_config`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml singbox_config`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar `build_singbox_config` em `src-tauri\src\singbox_config.rs`**
@@ -253,15 +253,15 @@ Gerar o JSON conforme o schema v1.12+:
 - `endpoints`: `type: "wireguard"`, `tag: "tunnel-out"`, `system: false`, `mtu` (default `1280` se ausente), `address`, `private_key`, `peers: [{ address, port, public_key, pre_shared_key (opcional), allowed_ips, persistent_keepalive_interval: wg.persistent_keepalive.unwrap_or(25) }]`.
 - `tun`: `interface_name: "discord-tun"`, `address: ["172.19.0.1/30"]`, `auto_route: true`, `strict_route: true`, `stack: "mixed"`, `route_exclude_address: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", format!("{resolved_peer_ip}/32")]` (usando `/128` se IPv6).
 
-- [ ] **Step 4: Rodar os testes (incluindo validação real no `sing-box check`)**
+- [ ] **Step 4: Rodar os testes (incluindo validaÃ§Ã£o real no `sing-box check`)**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml singbox_config`
-Expected: PASS — todos os 3 JSONs passam inclusive no `sing-box check -c`.
+Run: `cargo test --manifest-path src-tauri\Cargo.toml singbox_config`
+Expected: PASS â€” todos os 3 JSONs passam inclusive no `sing-box check -c`.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src-tauri\src\singbox_config.rs src-tauri\src\lib.rs
 git commit -m "feat: add sing-box v1.12+ config generator with schema validation test"
 ```
@@ -271,9 +271,9 @@ git commit -m "feat: add sing-box v1.12+ config generator with schema validation
 ### Task 4: Settings Persistence & Discord Process Manager
 
 **Files:**
-- Create: `d:\discord-tunnel\src-tauri\src\settings.rs`
-- Create: `d:\discord-tunnel\src-tauri\src\discord.rs`
-- Modify: `d:\discord-tunnel\src-tauri\src\lib.rs` (exportar `pub mod settings; pub mod discord;`)
+- Create: `src-tauri\src\settings.rs`
+- Create: `src-tauri\src\discord.rs`
+- Modify: `src-tauri\src\lib.rs` (exportar `pub mod settings; pub mod discord;`)
 
 **Interfaces:**
 - Produces (`settings.rs`):
@@ -327,23 +327,23 @@ fn builds_exact_chromium_proxy_and_dns_resolver_args() {
 
 - [ ] **Step 2: Rodar os testes para confirmar a falha**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml "settings|discord"`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml "settings|discord"`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar `settings.rs` e `discord.rs`**
 
-- `settings.rs`: escrita atômica (grava em `.tmp` e faz `rename`), cria diretórios pai automaticamente, fallback para `AppSettings::default()` se arquivo ausente ou corrompido (com `country: "US"`, `transport` definido conforme resultado do Spike da Tarefa 1).
-- `discord.rs`: varre `%LocalAppData%\Discord`, `DiscordPTB`, `DiscordCanary`; ordena pastas `app-X.Y.Z` numericamente por tupla `(u32, u32, u32)` ignorando pastas sem executável; para `restart_discord`, encerra processos pelo nome usando `taskkill /F /IM <exe_name>` (ignorando exit code 128 quando não há processo rodando), aguarda 500ms e inicia `Command::new(exe_path)` com `args(build_proxy_launch_args(port))` quando `Some(port)` (ou sem args quando `None`), usando `CREATE_NO_WINDOW`.
+- `settings.rs`: escrita atÃ´mica (grava em `.tmp` e faz `rename`), cria diretÃ³rios pai automaticamente, fallback para `AppSettings::default()` se arquivo ausente ou corrompido (com `country: "US"`, `transport` definido conforme resultado do Spike da Tarefa 1).
+- `discord.rs`: varre `%LocalAppData%\Discord`, `DiscordPTB`, `DiscordCanary`; ordena pastas `app-X.Y.Z` numericamente por tupla `(u32, u32, u32)` ignorando pastas sem executÃ¡vel; para `restart_discord`, encerra processos pelo nome usando `taskkill /F /IM <exe_name>` (ignorando exit code 128 quando nÃ£o hÃ¡ processo rodando), aguarda 500ms e inicia `Command::new(exe_path)` com `args(build_proxy_launch_args(port))` quando `Some(port)` (ou sem args quando `None`), usando `CREATE_NO_WINDOW`.
 
 - [ ] **Step 4: Rodar os testes para verificar que passam**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src-tauri\Cargo.toml src-tauri\Cargo.lock src-tauri\src\settings.rs src-tauri\src\discord.rs src-tauri\src\lib.rs
 git commit -m "feat: add settings persistence and Discord process manager"
 ```
@@ -353,9 +353,9 @@ git commit -m "feat: add settings persistence and Discord process manager"
 ### Task 5: Win32 Job Object & Tunnel Supervisor
 
 **Files:**
-- Create: `d:\discord-tunnel\src-tauri\src\job_object.rs`
-- Create: `d:\discord-tunnel\src-tauri\src\tunnel.rs`
-- Modify: `d:\discord-tunnel\src-tauri\src\lib.rs` (exportar `pub mod job_object; pub mod tunnel;`)
+- Create: `src-tauri\src\job_object.rs`
+- Create: `src-tauri\src\tunnel.rs`
+- Modify: `src-tauri\src\lib.rs` (exportar `pub mod job_object; pub mod tunnel;`)
 
 **Interfaces:**
 - Consumes: `wireguard::parse_wireguard_conf`, `singbox_config::build_singbox_config`, `settings::{AppSettings, TunnelMode, TransportMode}`
@@ -404,25 +404,25 @@ fn picks_available_loopback_port() {
 
 - [ ] **Step 2: Rodar os testes para confirmar a falha**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml "job_object|tunnel"`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml "job_object|tunnel"`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar `job_object.rs` e `tunnel.rs`**
 
 - `job_object.rs`: encapsular `CreateJobObjectW(null, null)`, configurar `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` com `BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `AssignProcessToJobObject(handle, child.as_raw_handle())`, e `CloseHandle` no `Drop`.
 - `tunnel.rs`:
-  - `connect`: garante teardown prévio; escolhe portas livres (`proxy_port`, e `warp_port` se `TunnelMode::Quick`); se `Quick`, sobe `warp-plus --cfon --country <CC> -b 127.0.0.1:<warp_port>` preso ao `KillOnCloseJob` e aguarda TCP connect na `warp_port` (timeout 20s); gera JSON com `build_singbox_config`, salva em `runtime_dir/config.json`, executa `sing-box check -c config.json` como preflight; sobe `sing-box run -c config.json` preso ao `KillOnCloseJob` (ou elevado via `ShellExecuteW("runas")` quando `TransportMode::Tun`); verifica IP de saída via `reqwest` usando `Proxy::all(format!("socks5h://127.0.0.1:{proxy_port}"))` contra `https://ipinfo.io/json` (fallback `https://api.country.is/`) medindo latência e passando por `parse_and_validate_exit_ip`. Em qualquer erro, mata os sidecars antes de retornar `Err(msg_pt_br)`.
+  - `connect`: garante teardown prÃ©vio; escolhe portas livres (`proxy_port`, e `warp_port` se `TunnelMode::Quick`); se `Quick`, sobe `warp-plus --cfon --country <CC> -b 127.0.0.1:<warp_port>` preso ao `KillOnCloseJob` e aguarda TCP connect na `warp_port` (timeout 20s); gera JSON com `build_singbox_config`, salva em `runtime_dir/config.json`, executa `sing-box check -c config.json` como preflight; sobe `sing-box run -c config.json` preso ao `KillOnCloseJob` (ou elevado via `ShellExecuteW("runas")` quando `TransportMode::Tun`); verifica IP de saÃ­da via `reqwest` usando `Proxy::all(format!("socks5h://127.0.0.1:{proxy_port}"))` contra `https://ipinfo.io/json` (fallback `https://api.country.is/`) medindo latÃªncia e passando por `parse_and_validate_exit_ip`. Em qualquer erro, mata os sidecars antes de retornar `Err(msg_pt_br)`.
   - `disconnect`: finaliza os processos filhos, dropa o `KillOnCloseJob` e retorna `TunnelState::Disconnected`.
 
 - [ ] **Step 4: Rodar os testes para verificar que passam**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml`
 Expected: PASS.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src-tauri\src\job_object.rs src-tauri\src\tunnel.rs src-tauri\src\lib.rs
 git commit -m "feat: add Win32 job object and tunnel sidecar supervisor"
 ```
@@ -432,10 +432,10 @@ git commit -m "feat: add Win32 job object and tunnel sidecar supervisor"
 ### Task 6: Tauri v2 Commands, System Tray & Clean Shutdown
 
 **Files:**
-- Modify: `d:\discord-tunnel\src-tauri\src\lib.rs`
-- Modify: `d:\discord-tunnel\src-tauri\src\main.rs`
-- Modify: `d:\discord-tunnel\src-tauri\tauri.conf.json`
-- Modify: `d:\discord-tunnel\src-tauri\capabilities\default.json`
+- Modify: `src-tauri\src\lib.rs`
+- Modify: `src-tauri\src\main.rs`
+- Modify: `src-tauri\tauri.conf.json`
+- Modify: `src-tauri\capabilities\default.json`
 
 **Interfaces:**
 - Consumes: `wireguard`, `settings`, `discord`, `tunnel`
@@ -444,20 +444,20 @@ git commit -m "feat: add Win32 job object and tunnel sidecar supervisor"
   - `get_settings() -> AppSettings`
   - `save_settings(settings: AppSettings) -> Result<AppSettings, String>`
   - `import_wireguard_conf(raw: String, label: String) -> Result<AppSettings, String>` (valida via `parse_wireguard_conf` antes de salvar)
-  - `connect() -> Result<TunnelState, String>` (conecta túnel e, se `auto_restart_discord == true` e `TransportMode::Proxy`, reinicia o Discord com `--proxy-server`)
-  - `disconnect() -> TunnelState` (desconecta túnel e, se estava em Proxy e `auto_restart_discord`, oferece/restaura Discord sem proxy)
+  - `connect() -> Result<TunnelState, String>` (conecta tÃºnel e, se `auto_restart_discord == true` e `TransportMode::Proxy`, reinicia o Discord com `--proxy-server`)
+  - `disconnect() -> TunnelState` (desconecta tÃºnel e, se estava em Proxy e `auto_restart_discord`, oferece/restaura Discord sem proxy)
   - `switch_country(country: String) -> Result<TunnelState, String>`
   - `detect_discord() -> Vec<DiscordInstallation>`
   - `restart_discord_now() -> Result<(), String>`
 - Produces (Tauri event): `"tunnel-state-changed"` com payload `TunnelState`.
 
-- [ ] **Step 1: Escrever teste unitário para validação no fluxo de importação e serialização JSON do `TunnelState` em `lib.rs`**
+- [ ] **Step 1: Escrever teste unitÃ¡rio para validaÃ§Ã£o no fluxo de importaÃ§Ã£o e serializaÃ§Ã£o JSON do `TunnelState` em `lib.rs`**
 
 Testar que `TunnelState::Connected` serializa com `#[serde(tag = "status", rename_all = "camelCase")]` produzindo `"status": "connected"`, `"exitIp"`, `"country"`, `"latencyMs"` (exatamente o contrato consumido pelo frontend).
 
 - [ ] **Step 2: Rodar o teste para confirmar a falha**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml state_serialization`
+Run: `cargo test --manifest-path src-tauri\Cargo.toml state_serialization`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar comandos Tauri, System Tray e encerramento seguro em `src-tauri\src\lib.rs` e `tauri.conf.json`**
@@ -465,17 +465,17 @@ Expected: FAIL.
 - Configurar janela `width: 420, height: 560, resizable: false, title: "Discord Tunnel"`.
 - Registrar `externalBin` em `tauri.conf.json` para `binaries/sing-box` e `binaries/warp-plus`, e `resources` para `binaries/wintun.dll`.
 - Criar System Tray com itens `"Abrir"`, `"Conectar / Desconectar"` e `"Sair"`; clicar no X da janela minimiza para a bandeja; clicar em `"Sair"` chama `tunnel.disconnect()` sincronamente antes de `app.exit(0)`.
-- Emitir `"tunnel-state-changed"` em toda mudança de estado.
+- Emitir `"tunnel-state-changed"` em toda mudanÃ§a de estado.
 
-- [ ] **Step 4: Verificar compilação e testes Rust**
+- [ ] **Step 4: Verificar compilaÃ§Ã£o e testes Rust**
 
-Run: `cargo test --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml; cargo check --manifest-path d:\discord-tunnel\src-tauri\Cargo.toml`
-Expected: PASS e zero erros de compilação.
+Run: `cargo test --manifest-path src-tauri\Cargo.toml; cargo check --manifest-path src-tauri\Cargo.toml`
+Expected: PASS e zero erros de compilaÃ§Ã£o.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src-tauri
 git commit -m "feat: wire Tauri v2 commands, system tray, and clean shutdown"
 ```
@@ -485,58 +485,58 @@ git commit -m "feat: wire Tauri v2 commands, system tray, and clean shutdown"
 ### Task 7: Minimalist Single-Screen UI & Proton Free Guide
 
 **Files:**
-- Create: `d:\discord-tunnel\src\types.ts`
-- Create: `d:\discord-tunnel\src\api.ts`
-- Create: `d:\discord-tunnel\src\components\ModeTabs.tsx`
-- Create: `d:\discord-tunnel\src\components\StatusPanel.tsx`
-- Create: `d:\discord-tunnel\src\components\WireGuardModal.tsx`
-- Modify: `d:\discord-tunnel\src\App.tsx`
-- Create: `d:\discord-tunnel\src\App.css`
-- Create: `d:\discord-tunnel\src\App.test.tsx`
+- Create: `src\types.ts`
+- Create: `src\api.ts`
+- Create: `src\components\ModeTabs.tsx`
+- Create: `src\components\StatusPanel.tsx`
+- Create: `src\components\WireGuardModal.tsx`
+- Modify: `src\App.tsx`
+- Create: `src\App.css`
+- Create: `src\App.test.tsx`
 
 **Interfaces:**
 - Consumes: todos os comandos IPC e evento `"tunnel-state-changed"` da Tarefa 6 via `src\api.ts`.
-- Produces: interface completa em pt-BR fiel ao wireframe da spec (tela única 420x560, botão principal Conectar/Desconectar, abas `Rápido (1-clique)` vs `WireGuard (Proton)`, seletor de país + botão `Trocar servidor`, status do Discord detectado, checkbox `Reiniciar Discord ao conectar`, modal de importação `.conf` com guia em 4 passos do Proton VPN Free, e seletor avançado `Proxy Leve (sem Admin)` vs `TUN Completo (TCP+UDP)`).
+- Produces: interface completa em pt-BR fiel ao wireframe da spec (tela Ãºnica 420x560, botÃ£o principal Conectar/Desconectar, abas `RÃ¡pido (1-clique)` vs `WireGuard (Proton)`, seletor de paÃ­s + botÃ£o `Trocar servidor`, status do Discord detectado, checkbox `Reiniciar Discord ao conectar`, modal de importaÃ§Ã£o `.conf` com guia em 4 passos do Proton VPN Free, e seletor avanÃ§ado `Proxy Leve (sem Admin)` vs `TUN Completo (TCP+UDP)`).
 
 - [ ] **Step 1: Escrever os testes que falham em `src\App.test.tsx`**
 
 ```tsx
 it("renders disconnected state, connects in Quick mode, and shows foreign exit IP", async () => {
   // mocka api.getSettings, api.getState, api.detectDiscord e api.connect
-  // clica no botão "CONECTAR" -> exibe "Conectado", país "US", IP e latência
+  // clica no botÃ£o "CONECTAR" -> exibe "Conectado", paÃ­s "US", IP e latÃªncia
 });
 
 it("blocks connect in WireGuard mode when no .conf is imported and opens import modal", async () => {
-  // troca para aba "WireGuard" sem .conf salvo -> botão abre modal/guia do Proton Free
+  // troca para aba "WireGuard" sem .conf salvo -> botÃ£o abre modal/guia do Proton Free
 });
 
 it("displays actionable error message when connection fails", async () => {
-  // mocka api.connect rejeitando com erro pt-BR -> renderiza alerta de erro com botão "Trocar servidor"
+  // mocka api.connect rejeitando com erro pt-BR -> renderiza alerta de erro com botÃ£o "Trocar servidor"
 });
 ```
 
 - [ ] **Step 2: Rodar os testes para confirmar a falha**
 
-Run: `cd d:\discord-tunnel; pnpm.cmd test`
+Run: `cd <repo-root>; pnpm.cmd test`
 Expected: FAIL.
 
 - [ ] **Step 3: Implementar `types.ts`, `api.ts`, componentes e `App.tsx`**
 
 Implementar em tema escuro limpo inspirado no Discord (`#1e1f22` / `#2b2d31` / `#5865f2` / `#23a559`), com:
 - `ModeTabs`: alterna `quick` vs `wireguard`.
-- `StatusPanel`: mostra status atual, país + IP de saída + latência quando conectado, estado do Discord (`Detectado (rodando)` / `Instalado` / `Não encontrado`), checkbox `Reiniciar Discord ao conectar`, e seletor de país (`US`, `NL`, `DE`, `CA`, `GB`, `PT`).
-- `WireGuardModal`: permite escolher arquivo `.conf` via `@tauri-apps/plugin-dialog` (ou colar texto), mostra guia curto em 4 passos de como baixar o `.conf` gratuito no Proton VPN Free, e exibe erro amigável caso o parser rejeite o arquivo.
-- Botão avançado discreto para alternar `Proxy Leve (sem Admin)` vs `TUN Completo (TCP+UDP)`.
+- `StatusPanel`: mostra status atual, paÃ­s + IP de saÃ­da + latÃªncia quando conectado, estado do Discord (`Detectado (rodando)` / `Instalado` / `NÃ£o encontrado`), checkbox `Reiniciar Discord ao conectar`, e seletor de paÃ­s (`US`, `NL`, `DE`, `CA`, `GB`, `PT`).
+- `WireGuardModal`: permite escolher arquivo `.conf` via `@tauri-apps/plugin-dialog` (ou colar texto), mostra guia curto em 4 passos de como baixar o `.conf` gratuito no Proton VPN Free, e exibe erro amigÃ¡vel caso o parser rejeite o arquivo.
+- BotÃ£o avanÃ§ado discreto para alternar `Proxy Leve (sem Admin)` vs `TUN Completo (TCP+UDP)`.
 
-- [ ] **Step 4: Rodar testes frontend, testes backend e build de produção do app**
+- [ ] **Step 4: Rodar testes frontend, testes backend e build de produÃ§Ã£o do app**
 
-Run: `cd d:\discord-tunnel; pnpm.cmd test; pnpm.cmd build; cargo test --manifest-path src-tauri\Cargo.toml; pnpm.cmd tauri build --debug`
-Expected: todos os testes Vitest e Cargo passam, e o executável Tauri compila em `src-tauri\target\debug\`.
+Run: `cd <repo-root>; pnpm.cmd test; pnpm.cmd build; cargo test --manifest-path src-tauri\Cargo.toml; pnpm.cmd tauri build --debug`
+Expected: todos os testes Vitest e Cargo passam, e o executÃ¡vel Tauri compila em `src-tauri\target\debug\`.
 
 - [ ] **Step 5: Commit**
 
 ```powershell
-cd d:\discord-tunnel
+cd <repo-root>
 git add src package.json
 git commit -m "feat: add minimalist single-screen UI and Proton Free onboarding"
 ```

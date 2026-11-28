@@ -1,29 +1,84 @@
 pub mod autostart;
 pub mod discord;
+pub mod dpapi;
 pub mod job_object;
 pub mod settings;
 pub mod singbox_config;
+pub mod tun_helper;
 pub mod tunnel;
 pub mod vpngate;
 pub mod wireguard;
 
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::Mutex;
 
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri_plugin_dialog::{DialogExt, FilePath};
 
 use autostart::{is_windows_autostart_enabled, set_windows_autostart};
 use discord::{detect_installations, restart_discord, DiscordInstallation};
+use dpapi::protect_secret;
 use settings::{
     load_settings, save_settings as persist_settings, AppSettings, TransportMode, TunnelMode,
 };
-use tunnel::{find_singbox_binary, QuickServerSummary, TunnelManager, TunnelState};
+use tunnel::{
+    cleanup_stale_runtime_files, find_singbox_binary, QuickServerSummary, TunnelManager,
+    TunnelState,
+};
 use wireguard::parse_wireguard_conf;
 
 const STATE_EVENT: &str = "tunnel-state-changed";
 const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
+
+/// Redacted settings DTO exposed to the WebView — never sends raw WireGuard PrivateKey into JS.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicAppSettings {
+    pub mode: TunnelMode,
+    pub transport: TransportMode,
+    pub country: String,
+    pub auto_restart_discord: bool,
+    pub has_wireguard_conf: bool,
+    pub wireguard_label: Option<String>,
+    pub auto_reconnect: bool,
+    pub start_with_windows: bool,
+    pub auto_connect_on_start: bool,
+}
+
+impl From<&AppSettings> for PublicAppSettings {
+    fn from(s: &AppSettings) -> Self {
+        Self {
+            mode: s.mode,
+            transport: s.transport,
+            country: s.country.clone(),
+            auto_restart_discord: s.auto_restart_discord,
+            has_wireguard_conf: s
+                .wireguard_conf_raw
+                .as_deref()
+                .map(|r| !r.trim().is_empty())
+                .unwrap_or(false),
+            wireguard_label: s.wireguard_label.clone(),
+            auto_reconnect: s.auto_reconnect,
+            start_with_windows: s.start_with_windows,
+            auto_connect_on_start: s.auto_connect_on_start,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SaveSettingsInput {
+    pub mode: TunnelMode,
+    pub transport: TransportMode,
+    pub country: String,
+    pub auto_restart_discord: bool,
+    pub auto_reconnect: bool,
+    pub start_with_windows: bool,
+    pub auto_connect_on_start: bool,
+}
 
 pub struct AppState {
     pub tunnel: TunnelManager,
@@ -33,15 +88,25 @@ pub struct AppState {
     pub binaries_dir: PathBuf,
 }
 
+pub fn normalize_country_code(raw: &str) -> Result<String, String> {
+    let up = raw.trim().to_ascii_uppercase();
+    if up == "AUTO" || (up.len() == 2 && up.bytes().all(|b| b.is_ascii_uppercase())) {
+        Ok(up)
+    } else {
+        Err(format!("Código de país inválido: {raw}"))
+    }
+}
+
 pub fn validate_and_apply_wireguard_import(
     current: &AppSettings,
     raw: &str,
     label: &str,
 ) -> Result<AppSettings, String> {
     parse_wireguard_conf(raw).map_err(|e| e.to_string())?;
+    let protected = protect_secret(raw)?;
     let mut updated = current.clone();
     updated.mode = TunnelMode::WireGuard;
-    updated.wireguard_conf_raw = Some(raw.to_string());
+    updated.wireguard_conf_raw = Some(protected);
     let trimmed_label = label.trim();
     updated.wireguard_label = Some(if trimmed_label.is_empty() {
         "wireguard.conf".to_string()
@@ -103,16 +168,32 @@ fn resolve_binaries_dir(app: &AppHandle) -> PathBuf {
             }
         }
     }
-    let dev_bins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
-    if find_singbox_binary(&dev_bins).is_ok() {
-        return dev_bins;
-    }
     if let Ok(res_dir) = app.path().resource_dir() {
         if find_singbox_binary(&res_dir).is_ok() {
             return res_dir;
         }
     }
-    dev_bins
+    #[cfg(debug_assertions)]
+    {
+        let dev_bins = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        if find_singbox_binary(&dev_bins).is_ok() {
+            return dev_bins;
+        }
+    }
+    std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(PathBuf::from))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+fn resolve_app_data_dir(app: &AppHandle) -> PathBuf {
+    if let Ok(dir) = app.path().app_data_dir() {
+        return dir;
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        return PathBuf::from(local).join("DiscordTunnel");
+    }
+    PathBuf::from(r"C:\ProgramData\DiscordTunnel")
 }
 
 fn emit_state(app: &AppHandle, state: &TunnelState) {
@@ -147,36 +228,50 @@ async fn get_state(state: State<'_, AppState>) -> Result<TunnelState, String> {
 }
 
 #[tauri::command]
-fn get_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
+fn get_settings(state: State<'_, AppState>) -> Result<PublicAppSettings, String> {
     state
         .settings
         .lock()
-        .map(|s| s.clone())
+        .map(|s| PublicAppSettings::from(&*s))
         .map_err(|_| "Erro interno ao ler configurações.".to_string())
 }
 
 #[tauri::command]
-fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<AppSettings, String> {
-    let prev_autostart = state
+fn save_settings(
+    state: State<'_, AppState>,
+    settings: SaveSettingsInput,
+) -> Result<PublicAppSettings, String> {
+    let country = normalize_country_code(&settings.country)?;
+
+    let mut next = state
         .settings
         .lock()
-        .map(|s| s.start_with_windows)
-        .unwrap_or(false);
+        .map_err(|_| "Erro interno ao ler configurações.".to_string())?
+        .clone();
 
-    if settings.start_with_windows != prev_autostart {
+    let prev_autostart = next.start_with_windows;
+    next.mode = settings.mode;
+    next.transport = settings.transport;
+    next.country = country;
+    next.auto_restart_discord = settings.auto_restart_discord;
+    next.auto_reconnect = settings.auto_reconnect;
+    next.start_with_windows = settings.start_with_windows;
+    next.auto_connect_on_start = settings.auto_connect_on_start;
+
+    if next.start_with_windows != prev_autostart {
         let exe = std::env::current_exe()
             .map_err(|e| format!("Não foi possível localizar o executável do app: {e}"))?;
-        set_windows_autostart(settings.start_with_windows, &exe)?;
+        set_windows_autostart(next.start_with_windows, &exe)?;
     }
 
-    persist_settings(&state.settings_path, &settings)
+    persist_settings(&state.settings_path, &next)
         .map_err(|e| format!("Falha ao salvar configurações: {e}"))?;
     let mut guard = state
         .settings
         .lock()
         .map_err(|_| "Erro interno ao atualizar configurações.".to_string())?;
-    *guard = settings.clone();
-    Ok(settings)
+    *guard = next.clone();
+    Ok(PublicAppSettings::from(&next))
 }
 
 #[tauri::command]
@@ -184,7 +279,7 @@ fn import_wireguard_conf(
     state: State<'_, AppState>,
     raw: String,
     label: String,
-) -> Result<AppSettings, String> {
+) -> Result<PublicAppSettings, String> {
     let current = state
         .settings
         .lock()
@@ -198,19 +293,38 @@ fn import_wireguard_conf(
         .lock()
         .map_err(|_| "Erro interno ao atualizar configurações.".to_string())?;
     *guard = updated.clone();
-    Ok(updated)
+    Ok(PublicAppSettings::from(&updated))
 }
 
+/// Opens the native OS file picker directly from Rust so WebView JS never supplies raw filesystem paths.
 #[tauri::command]
-fn import_wireguard_file(state: State<'_, AppState>, path: String) -> Result<AppSettings, String> {
-    let file_path = PathBuf::from(&path);
-    let raw = read_wireguard_file_bounded(&file_path)?;
-    let label = file_path
+async fn pick_and_import_wireguard_file(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<Option<PublicAppSettings>, String> {
+    let (tx, rx) = tokio::sync::oneshot::channel::<Option<FilePath>>();
+    app.dialog()
+        .file()
+        .add_filter("WireGuard Config", &["conf"])
+        .pick_file(move |selected| {
+            let _ = tx.send(selected);
+        });
+
+    let Some(file_path) = rx.await.ok().flatten() else {
+        return Ok(None);
+    };
+    let path = file_path
+        .into_path()
+        .map_err(|_| "Caminho selecionado inválido.".to_string())?;
+
+    let raw = read_wireguard_file_bounded(&path)?;
+    let label = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("wireguard.conf")
         .to_string();
-    import_wireguard_conf(state, raw, label)
+    let saved = import_wireguard_conf(state, raw, label)?;
+    Ok(Some(saved))
 }
 
 async fn perform_connect(
@@ -295,12 +409,13 @@ async fn switch_country(
     state: State<'_, AppState>,
     country: String,
 ) -> Result<TunnelState, String> {
+    let normalized = normalize_country_code(&country)?;
     let updated = {
         let mut guard = state
             .settings
             .lock()
             .map_err(|_| "Erro interno ao atualizar país.".to_string())?;
-        guard.country = country.trim().to_ascii_uppercase();
+        guard.country = normalized;
         persist_settings(&state.settings_path, &guard)
             .map_err(|e| format!("Falha ao salvar país: {e}"))?;
         guard.clone()
@@ -319,13 +434,14 @@ async fn list_quick_servers(
     state: State<'_, AppState>,
     country: Option<String>,
 ) -> Result<Vec<QuickServerSummary>, String> {
-    let target_country = country.unwrap_or_else(|| {
-        state
+    let target_country = match country {
+        Some(c) => normalize_country_code(&c)?,
+        None => state
             .settings
             .lock()
             .map(|s| s.country.clone())
-            .unwrap_or_else(|_| "AUTO".to_string())
-    });
+            .unwrap_or_else(|_| "AUTO".to_string()),
+    };
     state.tunnel.list_quick_servers(&target_country).await
 }
 
@@ -369,15 +485,23 @@ pub fn run() {
         }))
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
-            let app_data = app
-                .path()
-                .app_data_dir()
-                .unwrap_or_else(|_| std::env::temp_dir().join("discord-tunnel"));
+            let app_data = resolve_app_data_dir(app.handle());
             let settings_path = app_data.join("settings.json");
             let runtime_dir = app_data.join("runtime");
+            cleanup_stale_runtime_files(&runtime_dir);
             let binaries_dir = resolve_binaries_dir(app.handle());
             let mut initial_settings = load_settings(&settings_path);
             initial_settings.start_with_windows = is_windows_autostart_enabled();
+
+            // Migrate legacy plaintext WireGuard secret on disk to Windows DPAPI automatically
+            if let Some(raw) = initial_settings.wireguard_conf_raw.as_deref() {
+                if !raw.starts_with("dpapi:") && !raw.trim().is_empty() {
+                    if let Ok(encrypted) = protect_secret(raw) {
+                        initial_settings.wireguard_conf_raw = Some(encrypted);
+                        let _ = persist_settings(&settings_path, &initial_settings);
+                    }
+                }
+            }
 
             let should_auto_connect = initial_settings.auto_connect_on_start
                 && initial_settings.transport == TransportMode::Proxy;
@@ -475,7 +599,7 @@ pub fn run() {
             get_settings,
             save_settings,
             import_wireguard_conf,
-            import_wireguard_file,
+            pick_and_import_wireguard_file,
             connect,
             disconnect,
             switch_country,
@@ -500,16 +624,32 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
-    fn wireguard_import_validates_and_switches_mode() {
+    fn wireguard_import_validates_encrypts_with_dpapi_and_redacts_public_dto() {
         let base = AppSettings::default();
-        let valid = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 149.40.50.10:51820\n";
+        let valid = "[Interface]\nPrivateKey = TEST_WG_PRIVATE_KEY=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 198.51.100.10:51820\n";
         let updated = validate_and_apply_wireguard_import(&base, valid, "us-free.conf")
             .expect("valid import");
         assert_eq!(updated.mode, TunnelMode::WireGuard);
         assert_eq!(updated.wireguard_label.as_deref(), Some("us-free.conf"));
-        assert_eq!(updated.wireguard_conf_raw.as_deref(), Some(valid));
+        let stored = updated.wireguard_conf_raw.as_deref().unwrap();
+        assert!(stored.starts_with("dpapi:"));
+        assert!(!stored.contains("TEST_WG_PRIVATE_KEY"));
+
+        let public = PublicAppSettings::from(&updated);
+        assert!(public.has_wireguard_conf);
+        let serialized = serde_json::to_string(&public).unwrap();
+        assert!(!serialized.contains("TEST_WG_PRIVATE_KEY"));
+        assert!(!serialized.contains("dpapi:"));
 
         assert!(validate_and_apply_wireguard_import(&base, "invalid", "bad.conf").is_err());
+    }
+
+    #[test]
+    fn validates_country_codes() {
+        assert_eq!(normalize_country_code("auto").unwrap(), "AUTO");
+        assert_eq!(normalize_country_code("us").unwrap(), "US");
+        assert!(normalize_country_code("INVALID").is_err());
+        assert!(normalize_country_code("1A").is_err());
     }
 
     #[test]
@@ -574,7 +714,7 @@ mod tests {
     #[test]
     fn restores_discord_only_when_disconnecting_from_proxy_mode_with_auto_restart() {
         let connected_proxy = TunnelState::Connected {
-            exit_ip: "1.2.3.4".to_string(),
+            exit_ip: "198.51.100.4".to_string(),
             country: "US".to_string(),
             server_name: "s".to_string(),
             latency_ms: 50,
@@ -583,7 +723,7 @@ mod tests {
             proxy_port: Some(10808),
         };
         let connected_tun = TunnelState::Connected {
-            exit_ip: "1.2.3.4".to_string(),
+            exit_ip: "198.51.100.4".to_string(),
             country: "US".to_string(),
             server_name: "s".to_string(),
             latency_ms: 50,

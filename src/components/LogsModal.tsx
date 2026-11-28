@@ -14,10 +14,14 @@ export function LogsModal({ open, logs, onClose, onRefresh }: LogsModalProps) {
   if (!open) return null;
 
   async function handleCopy() {
-    if (navigator.clipboard) {
-      await navigator.clipboard.writeText(logs.join('\n'));
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1800);
+    try {
+      if (navigator.clipboard) {
+        await navigator.clipboard.writeText(logs.join('\n'));
+        setCopied(true);
+        setTimeout(() => setCopied(false), 1800);
+      }
+    } catch {
+      setCopied(false);
     }
   }
 

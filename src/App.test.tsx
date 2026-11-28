@@ -15,7 +15,7 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     transport: 'proxy',
     country: 'AUTO',
     autoRestartDiscord: true,
-    wireguardConfRaw: null,
+    hasWireguardConf: false,
     wireguardLabel: null,
     autoReconnect: true,
     startWithWindows: false,
@@ -32,7 +32,7 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
   const sampleServers: QuickServerSummary[] = [
     {
       hostname: 'ar-fast',
-      ip: '186.22.54.113',
+      ip: '198.51.100.10',
       countryShort: 'AR',
       countryLong: 'Argentina',
       speedMbps: 111,
@@ -41,7 +41,7 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     },
     {
       hostname: 'us-stable',
-      ip: '198.51.100.10',
+      ip: '203.0.113.10',
       countryShort: 'US',
       countryLong: 'United States',
       speedMbps: 85,
@@ -53,24 +53,23 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     getState: vi.fn(async (): Promise<TunnelState> => ({ status: 'disconnected' })),
     getSettings: vi.fn(async () => defaultSettings),
     saveSettings: vi.fn(async (s) => s),
-    importWireguardConf: vi.fn(async (raw: string, label: string): Promise<AppSettings> => ({
+    importWireguardConf: vi.fn(async (_raw: string, label: string): Promise<AppSettings> => ({
       ...defaultSettings,
       mode: 'wireGuard',
-      wireguardConfRaw: raw,
+      hasWireguardConf: true,
       wireguardLabel: label,
     })),
-    importWireguardFile: vi.fn(async (): Promise<AppSettings> => ({
+    pickAndImportWireguardFile: vi.fn(async (): Promise<AppSettings | null> => ({
       ...defaultSettings,
       mode: 'wireGuard',
-      wireguardConfRaw: '[Interface]',
+      hasWireguardConf: true,
       wireguardLabel: 'us-free.conf',
     })),
-    pickWireguardFile: vi.fn(async () => null),
     connect: vi.fn(async () => ({
       status: 'connected' as const,
-      exitIp: '186.22.54.113',
+      exitIp: '198.51.100.10',
       country: 'AR',
-      serverName: 'vpn295622396',
+      serverName: 'ar-fast',
       latencyMs: 38,
       mode: 'quick' as const,
       transport: 'proxy' as const,
@@ -100,7 +99,7 @@ describe('Discord Tunnel App', () => {
 
     await waitFor(() => {
       expect(screen.getByText(/Conectado/i)).toBeInTheDocument();
-      expect(screen.getByText(/186\.22\.54\.113/)).toBeInTheDocument();
+      expect(screen.getByText(/198\.51\.100\.10/)).toBeInTheDocument();
       expect(screen.getByText(/38 ms/)).toBeInTheDocument();
     });
     expect(api.connect).toHaveBeenCalledWith(false, undefined);
@@ -174,7 +173,7 @@ describe('Discord Tunnel App', () => {
     expect(api.connect).not.toHaveBeenCalled();
 
     const confText =
-      '[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820';
+      '[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 198.51.100.4:51820';
     fireEvent.change(screen.getByPlaceholderText(/PrivateKey/i), {
       target: { value: confText },
     });
@@ -190,7 +189,7 @@ describe('Discord Tunnel App', () => {
     const api = makeMockApi({
       switchCountry: vi.fn(async (country) => ({
         status: 'connected' as const,
-        exitIp: '198.51.100.10',
+        exitIp: '203.0.113.10',
         country,
         serverName: 'us-node',
         latencyMs: 95,
@@ -213,7 +212,7 @@ describe('Discord Tunnel App', () => {
     fireEvent.change(screen.getByLabelText(/País/i), { target: { value: 'US' } });
     await waitFor(() => {
       expect(api.switchCountry).toHaveBeenCalledWith('US');
-      expect(screen.getByText(/198\.51\.100\.10/)).toBeInTheDocument();
+      expect(screen.getByText(/203\.0\.113\.10/)).toBeInTheDocument();
     });
 
     fireEvent.click(screen.getByRole('button', { name: /^desconectar$/i }));
