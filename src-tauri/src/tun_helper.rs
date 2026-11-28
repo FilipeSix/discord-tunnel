@@ -12,7 +12,7 @@ use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 
 use crate::job_object::KillOnCloseJob;
-use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
+use crate::singbox_config::{build_singbox_config, SingboxMode};
 pub use crate::tun_protocol::{TunEndpointPayload, TunHelperRequest};
 use crate::tunnel::find_singbox_binary;
 use crate::vpngate::{is_public_unicast_ip, validate_openvpn_config};
@@ -237,6 +237,7 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::singbox_config::ProbeConfig;
     use crate::wireguard::WireGuardConfig;
 
     #[test]

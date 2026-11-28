@@ -1763,8 +1763,8 @@ mod tests {
     fn sleeping_command() -> Command {
         #[cfg(windows)]
         {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", "ping -n 30 127.0.0.1 >nul"]);
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
             cmd
         }
         #[cfg(target_os = "linux")]

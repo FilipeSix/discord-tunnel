@@ -96,6 +96,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn transport_capabilities_are_enforced_in_the_backend() {
+        assert!(validate_transport(TransportMode::Proxy).is_ok());
+        assert_eq!(
+            validate_transport(TransportMode::Tun).is_ok(),
+            cfg!(windows)
+        );
+    }
+
+    #[test]
     fn returns_defaults_when_file_missing_or_corrupt_and_roundtrips_saved_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("nested").join("settings.json");

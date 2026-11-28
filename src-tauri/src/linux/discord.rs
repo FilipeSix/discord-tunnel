@@ -124,12 +124,17 @@ pub fn restart_discord(exe: &Path, socks_port: Option<u16>) -> Result<(), String
     if let Some(port) = socks_port {
         cmd.args(build_proxy_launch_args(port));
     }
-    cmd.current_dir(expected.parent().unwrap())
+    let mut child = cmd
+        .current_dir(expected.parent().unwrap())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| format!("Falha ao iniciar o Discord: {e}"))?;
+    // Reap Discord after it exits; dropping std::process::Child alone leaves a zombie on Unix.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
     Ok(())
 }
 
