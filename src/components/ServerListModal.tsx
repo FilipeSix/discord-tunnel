@@ -48,7 +48,7 @@ export function ServerListModal({
 
         {loading && <p className="loading-note" role="status"><LoaderCircle className="spin" size={15} /> Consultando servidores disponíveis...</p>}
         {error && <p className="error-text">{error}</p>}
-        <p className="text-muted server-explanation">Rede gratuita VPNGate. Compare a latência local; a velocidade anunciada pelo servidor pode variar na sua conexão.</p>
+        <p className="text-muted server-explanation">Rede gratuita VPNGate. A latência local usa até três amostras TCP. A variação e as falhas são desses testes, não da voz. Os Mbps são informados pelo servidor.</p>
 
         {!loading && !error && servers.length === 0 && (
           <p className="text-muted">Nenhum servidor encontrado no momento.</p>
@@ -73,6 +73,8 @@ export function ServerListModal({
               </div>
               <div className="server-item-stats">
                 <strong>{srv.measuredLatencyMs != null ? `${srv.measuredLatencyMs} ms local` : 'Sem medição local'}</strong>
+                {srv.variationMs != null && <span>Variação: {srv.variationMs} ms</span>}
+                {srv.successfulSamples != null && <span>{srv.successfulSamples}/3 respostas TCP{srv.failedSamples ? ` · ${srv.failedSamples} falhas` : ''}</span>}
                 <span>{srv.speedMbps} Mbps informados</span>
                 <span>{srv.pingMs} ms informados</span>
                 {!!srv.successfulConnections && <span>{srv.successfulConnections} {srv.successfulConnections === 1 ? 'conexão bem-sucedida' : 'conexões bem-sucedidas'}</span>}

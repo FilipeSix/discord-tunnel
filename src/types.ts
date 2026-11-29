@@ -2,7 +2,8 @@ export type TunnelMode = 'quick' | 'wireGuard';
 export type TransportMode = 'proxy' | 'tun';
 
 export interface WireGuardProfile { id: string; label: string; sessionOnly?: boolean }
-export interface ProfileTestResult { profileId: string; latencyMs: number | null; country: string | null; error: string | null }
+export interface ProbeStats { medianMs: number | null; variationMs: number | null; successfulSamples: number; failedSamples: number }
+export interface ProfileTestResult { profileId: string; latencyMs: number | null; country: string | null; error: string | null; quality?: ProbeStats | null }
 export interface HealthSnapshot { status: 'idle' | 'healthy' | 'degraded'; message: string; checkedAt: number | null; consecutiveFailures: number }
 
 export interface AppSettings {
@@ -32,6 +33,9 @@ export interface QuickServerSummary {
   pingMs: number;
   protocol: string;
   measuredLatencyMs?: number | null;
+  variationMs?: number | null;
+  failedSamples?: number;
+  successfulSamples?: number;
   successfulConnections?: number;
   coolingDown?: boolean;
 }

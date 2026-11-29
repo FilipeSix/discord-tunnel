@@ -28,7 +28,7 @@ use windows_sys::Win32::{
 
 use crate::diagnostics::{sanitize_logs, HealthSnapshot};
 use crate::job_object::KillOnCloseJob;
-use crate::quality::{now_secs, ServerHistory};
+use crate::quality::{now_secs, ProbeStats, ServerHistory};
 use crate::session_secrets::unprotect as unprotect_secret;
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
 use crate::singbox_config::ProbeConfig;
@@ -82,6 +82,9 @@ pub struct QuickServerSummary {
     pub ping_ms: u32,
     pub protocol: String,
     pub measured_latency_ms: Option<u64>,
+    pub variation_ms: Option<u64>,
+    pub failed_samples: u32,
+    pub successful_samples: u32,
     pub successful_connections: u32,
     pub cooling_down: bool,
 }
@@ -97,6 +100,9 @@ impl From<&VpnGateServer> for QuickServerSummary {
             ping_ms: s.ping_ms,
             protocol: s.openvpn.network.to_ascii_uppercase(),
             measured_latency_ms: None,
+            variation_ms: None,
+            failed_samples: 0,
+            successful_samples: 0,
             successful_connections: 0,
             cooling_down: false,
         }
@@ -242,6 +248,57 @@ pub fn select_quick_candidates(
         ranked.to_vec()
     } else {
         out
+    }
+}
+
+/// Spread new measurements across countries rather than spending every slot on
+/// one region. The caller's measured ranking is retained within each pass.
+fn candidate_shortlist(ranked: &[VpnGateServer], cap: usize) -> Vec<VpnGateServer> {
+    let mut chosen = Vec::new();
+    let mut countries = HashMap::<String, usize>::new();
+    for server in ranked {
+        let count = countries.entry(server.country_short.clone()).or_default();
+        if *count < 2 && chosen.len() < cap {
+            chosen.push(server.clone());
+            *count += 1;
+        }
+    }
+    for server in ranked {
+        if chosen.len() == cap {
+            break;
+        }
+        if !chosen.iter().any(|s| s.hostname == server.hostname) {
+            chosen.push(server.clone());
+        }
+    }
+    chosen
+}
+
+fn order_by_route_quality(
+    candidates: &mut [VpnGateServer],
+    measured: &HashMap<String, ProbeStats>,
+    country: &str,
+) {
+    candidates.sort_by_key(|s| {
+        let stats = measured
+            .get(&s.hostname)
+            .filter(|s| s.successful_samples >= 2);
+        let score = stats
+            .and_then(ProbeStats::score)
+            .map(|score| score.saturating_add(if s.openvpn.network == "tcp" { 20 } else { 0 }))
+            .unwrap_or(u64::MAX);
+        (
+            country != "AUTO" && !s.country_short.eq_ignore_ascii_case(country),
+            score,
+        )
+    });
+}
+
+struct ProbeWorkspace(PathBuf);
+impl Drop for ProbeWorkspace {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0.join("singbox-0-0.log"));
+        let _ = std::fs::remove_dir(&self.0);
     }
 }
 
@@ -398,7 +455,10 @@ struct TunnelInner {
     #[cfg(target_os = "linux")]
     last_tun_logs: Option<crate::tun_helper::Logs>,
     history: ServerHistory,
-    measured: HashMap<String, (Instant, u64)>,
+    measured: HashMap<String, (Instant, ProbeStats)>,
+    route_measured: HashMap<String, (Instant, ProbeStats)>,
+    network_hint: Option<IpAddr>,
+    route_quality: ProbeStats,
     health_probe: Option<HealthProbe>,
     health: HealthSnapshot,
     events: Vec<String>,
@@ -451,20 +511,6 @@ async fn read_response_limited(
     String::from_utf8(buf).map_err(|_| "Resposta HTTP não é UTF-8 válido.".to_string())
 }
 
-async fn measure_tcp_ping_ms(host: &str, port: u16) -> Option<u64> {
-    let resolved = resolve_peer_ip(host).await.ok()?;
-    let start = Instant::now();
-    let res = tokio::time::timeout(
-        Duration::from_secs(2),
-        TcpStream::connect((resolved.as_str(), port)),
-    )
-    .await;
-    match res {
-        Ok(Ok(_stream)) => Some(start.elapsed().as_millis().max(1) as u64),
-        _ => None,
-    }
-}
-
 fn cleanup_old_logs(runtime_dir: &Path, keep: &Path) {
     let Ok(entries) = std::fs::read_dir(runtime_dir) else {
         return;
@@ -508,6 +554,9 @@ impl TunnelManager {
                 last_tun_logs: None,
                 history,
                 measured: HashMap::new(),
+                route_measured: HashMap::new(),
+                network_hint: crate::network_quality::network_hint(),
+                route_quality: ProbeStats::default(),
                 health_probe: None,
                 health: HealthSnapshot::default(),
                 events: Vec::new(),
@@ -548,6 +597,125 @@ impl TunnelManager {
 
     pub async fn health(&self) -> HealthSnapshot {
         self.inner.lock().await.health.clone()
+    }
+
+    pub async fn route_quality(&self) -> ProbeStats {
+        self.inner.lock().await.route_quality.clone()
+    }
+
+    async fn refresh_network_hint(&self) {
+        let hint = crate::network_quality::network_hint();
+        self.observe_network_hint(hint).await;
+    }
+
+    async fn observe_network_hint(&self, hint: Option<IpAddr>) {
+        let mut guard = self.inner.lock().await;
+        if hint != guard.network_hint {
+            guard.network_hint = hint;
+            guard.measured.clear();
+            guard.route_measured.clear();
+            // Failures on the old access network must not blacklist a server.
+            for record in guard.history.servers.values_mut() {
+                record.consecutive_failures = 0;
+                record.latency_ms = None;
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn compare_candidate_routes(
+        &self,
+        candidates: &mut [VpnGateServer],
+        singbox: &Path,
+        binaries_dir: &Path,
+        runtime_dir: &Path,
+        country: &str,
+        gen: u64,
+    ) -> Result<(), String> {
+        let mut tasks = tokio::task::JoinSet::new();
+        let limit = Arc::new(tokio::sync::Semaphore::new(2));
+        for (index, server) in candidates.iter().take(3).cloned().enumerate() {
+            if self
+                .inner
+                .lock()
+                .await
+                .route_measured
+                .get(&server.hostname)
+                .is_some_and(|(at, stats)| {
+                    at.elapsed() < VPNGATE_CACHE_TTL && stats.successful_samples >= 2
+                })
+            {
+                continue;
+            }
+            let singbox = singbox.to_path_buf();
+            let binaries = binaries_dir.to_path_buf();
+            let runtime = runtime_dir.join(format!("candidate-probe-{gen}-{index}"));
+            let limit = Arc::clone(&limit);
+            tasks.spawn(async move {
+                let _permit = limit.acquire_owned().await.ok()?;
+                crate::private_fs::create_private_dir(&runtime).ok()?;
+                let _workspace = ProbeWorkspace(runtime.clone());
+                let probe = TunnelManager::new();
+                let port = pick_free_loopback_port().ok()?;
+                let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
+                    listen_port: port,
+                    ovpn: &server.openvpn,
+                });
+                let result = tokio::time::timeout(
+                    Duration::from_secs(14),
+                    probe.launch_proxy_and_verify(
+                        &singbox,
+                        &binaries,
+                        &runtime,
+                        &cfg,
+                        port,
+                        TunnelMode::Quick,
+                        &server.hostname,
+                        (&server.openvpn.server, server.openvpn.server_port),
+                        None,
+                        0,
+                        0,
+                    ),
+                )
+                .await;
+                let stats = probe.route_quality().await;
+                probe.disconnect().await;
+                match result {
+                    Ok(Ok(_)) if stats.successful_samples >= 2 => Some((server.hostname, stats)),
+                    _ => None,
+                }
+            });
+        }
+        let deadline = tokio::time::sleep(Duration::from_secs(20));
+        tokio::pin!(deadline);
+        loop {
+            tokio::select! {
+                biased;
+                _ = self.cancelled(gen) => {
+                    tasks.shutdown().await;
+                    return Err("Conexão cancelada.".into());
+                },
+                _ = &mut deadline => break,
+                result = tasks.join_next() => match result {
+                    Some(Ok(Some((host, stats)))) => {
+                        self.inner.lock().await.route_measured.insert(host, (Instant::now(), stats));
+                    }
+                    Some(_) => {},
+                    None => break,
+                }
+            }
+        }
+        // Await cancellation so all engines and scratch logs are gone before TUN starts.
+        tasks.shutdown().await;
+        let guard = self.inner.lock().await;
+        let measured = guard
+            .route_measured
+            .iter()
+            .filter(|(_, (at, _))| at.elapsed() < VPNGATE_CACHE_TTL)
+            .map(|(host, (_, stats))| (host.clone(), stats.clone()))
+            .collect();
+        order_by_route_quality(candidates, &measured, country);
+        Ok(())
     }
 
     pub async fn diagnostic_lines(&self) -> Vec<String> {
@@ -611,7 +779,12 @@ impl TunnelManager {
                     .measured
                     .get(&s.hostname)
                     .filter(|(at, _)| at.elapsed() < VPNGATE_CACHE_TTL)
-                    .map(|(_, ms)| *ms);
+                    .and_then(|(_, stats)| stats.median_ms);
+                if let Some((_, stats)) = guard.measured.get(&s.hostname) {
+                    summary.variation_ms = stats.variation_ms;
+                    summary.failed_samples = stats.failed_samples;
+                    summary.successful_samples = stats.successful_samples;
+                }
                 summary.successful_connections = guard
                     .history
                     .servers
@@ -683,24 +856,40 @@ impl TunnelManager {
         servers: &[VpnGateServer],
         country: &str,
     ) -> Vec<VpnGateServer> {
+        self.refresh_network_hint().await;
         let now = now_secs();
         let (history, mut measured) = {
-            let guard = self.inner.lock().await;
+            let mut guard = self.inner.lock().await;
+            guard
+                .measured
+                .retain(|_, (at, _)| at.elapsed() < VPNGATE_CACHE_TTL);
+            guard
+                .route_measured
+                .retain(|_, (at, _)| at.elapsed() < VPNGATE_CACHE_TTL);
             (
                 guard.history.clone(),
                 guard
                     .measured
                     .iter()
                     .filter(|(_, (at, _))| at.elapsed() < VPNGATE_CACHE_TTL)
-                    .map(|(host, (_, ms))| (host.clone(), *ms))
+                    .filter_map(|(host, (_, stats))| {
+                        stats.score().map(|score| (host.clone(), score))
+                    })
                     .collect::<HashMap<_, _>>(),
             )
         };
         let preliminary = history.rank(servers, country, &measured, now);
         let semaphore = Arc::new(tokio::sync::Semaphore::new(4));
         let mut tasks = tokio::task::JoinSet::new();
-        for server in preliminary.iter().take(16) {
-            if measured.contains_key(&server.hostname) {
+        for server in candidate_shortlist(&preliminary, 16) {
+            if self
+                .inner
+                .lock()
+                .await
+                .measured
+                .get(&server.hostname)
+                .is_some_and(|(at, _)| at.elapsed() < VPNGATE_CACHE_TTL)
+            {
                 continue;
             }
             let server = server.clone();
@@ -714,24 +903,28 @@ impl TunnelManager {
                 } else {
                     443
                 };
-                let ms = tokio::time::timeout(
-                    Duration::from_millis(2200),
-                    measure_tcp_ping_ms(&server.openvpn.server, port),
-                )
+                let stats = match tokio::time::timeout(Duration::from_secs(4), async {
+                    let ip = resolve_peer_ip(&server.openvpn.server).await.ok()?;
+                    Some(crate::network_quality::tcp_samples(&ip, port).await)
+                })
                 .await
-                .ok()
-                .flatten()?;
-                Some((server.hostname, ms))
+                {
+                    Ok(Some(stats)) => stats,
+                    _ => ProbeStats::from_samples(&[None, None, None]),
+                };
+                Some((server.hostname, stats))
             });
         }
         while let Some(Ok(result)) = tasks.join_next().await {
-            if let Some((host, ms)) = result {
-                measured.insert(host.clone(), ms);
+            if let Some((host, stats)) = result {
+                if let Some(score) = stats.score() {
+                    measured.insert(host.clone(), score);
+                }
                 self.inner
                     .lock()
                     .await
                     .measured
-                    .insert(host, (Instant::now(), ms));
+                    .insert(host, (Instant::now(), stats));
             }
         }
         history.rank(servers, country, &measured, now)
@@ -897,6 +1090,7 @@ impl TunnelManager {
         let manager = self.clone();
         tokio::spawn(async move {
             let mut next_health_check = Instant::now() + manager.health_interval;
+            let mut slow_checks = 0u32;
             loop {
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 if manager.generation.load(Ordering::SeqCst) != gen {
@@ -939,12 +1133,28 @@ impl TunnelManager {
                     } else {
                         false
                     };
+                    let route_stats = if result.is_ok() {
+                        tokio::select! {
+                            biased;
+                            _ = manager.cancelled(gen) => break,
+                            stats = crate::network_quality::discord_samples(probe.port, auth) => Some(stats),
+                        }
+                    } else {
+                        None
+                    };
                     let mut guard = manager.inner.lock().await;
                     if manager.generation.load(Ordering::SeqCst) != gen {
                         break;
                     }
                     match result {
                         Ok(_) => {
+                            slow_checks = if route_stats.as_ref().is_some_and(|stats| {
+                                stats.materially_slower_than(&guard.route_quality)
+                            }) {
+                                slow_checks.saturating_add(1)
+                            } else {
+                                0
+                            };
                             guard.health = HealthSnapshot {
                                 status: "healthy".into(),
                                 message:
@@ -953,6 +1163,10 @@ impl TunnelManager {
                                 checked_at: Some(now_secs()),
                                 consecutive_failures: 0,
                             };
+                            if slow_checks >= 3 {
+                                guard.health.status = "degraded".into();
+                                guard.health.message = "O acesso HTTPS ao Discord ficou mais lento em três verificações. A conexão foi mantida; compare outros servidores ou perfis quando puder interromper a chamada.".into();
+                            }
                         }
                         Err(detail) => {
                             let failures = if brazil_exit {
@@ -1146,9 +1360,11 @@ impl TunnelManager {
             on_state,
         )
         .await;
-        let ranked = self
-            .prepare_candidates(&all_servers, &settings.country)
-            .await;
+        let ranked = tokio::select! {
+            biased;
+            _ = self.cancelled(gen) => return Err("Conexão cancelada.".into()),
+            ranked = self.prepare_candidates(&all_servers, &settings.country) => ranked,
+        };
 
         let skipped: Vec<String> = {
             let mut guard = self.inner.lock().await;
@@ -1162,6 +1378,21 @@ impl TunnelManager {
         if candidates.is_empty() {
             self.inner.lock().await.tried_hosts.clear();
             candidates = ranked;
+        }
+
+        if preferred_hostname.is_none() && candidates.len() > 1 {
+            self.set_state(TunnelState::Connecting {
+                step: "Comparando as melhores rotas até o Discord; isso pode levar até 20 segundos...".into(),
+            }, on_state).await;
+            self.compare_candidate_routes(
+                &mut candidates,
+                singbox,
+                binaries_dir,
+                runtime_dir,
+                &settings.country,
+                gen,
+            )
+            .await?;
         }
 
         let attempt_cap = match settings.transport {
@@ -1452,7 +1683,7 @@ impl TunnelManager {
         mode: TunnelMode,
         transport: TransportMode,
         server_name: &str,
-        ping_target: (&str, u16),
+        _ping_target: (&str, u16),
         _reported_ping_ms: Option<u64>,
         gen: u64,
     ) -> Result<TunnelState, String> {
@@ -1497,9 +1728,15 @@ impl TunnelManager {
                     active.terminate();
                     return Err("Conexão cancelada.".to_string());
                 }
-                let real_latency_ms = measure_tcp_ping_ms(ping_target.0, ping_target.1)
-                    .await
-                    .unwrap_or(http_latency_ms);
+                let stats = tokio::select! {
+                    biased;
+                    _ = self.cancelled(gen) => {
+                        active.terminate();
+                        return Err("Conexão cancelada.".into());
+                    },
+                    stats = crate::network_quality::discord_samples(probe_port, probe_auth) => stats,
+                };
+                let real_latency_ms = stats.median_ms.unwrap_or(http_latency_ms);
 
                 let proxy_port = match transport {
                     TransportMode::Proxy => Some(probe_port),
@@ -1515,6 +1752,11 @@ impl TunnelManager {
                     proxy_port,
                 };
                 let mut guard = self.inner.lock().await;
+                if self.generation.load(Ordering::SeqCst) != gen {
+                    active.terminate();
+                    return Err("Conexão cancelada.".into());
+                }
+                guard.route_quality = stats;
                 guard.health_probe = Some(HealthProbe {
                     port: probe_port,
                     auth: probe_auth.map(|(u, p)| (u.into(), p.into())),
@@ -1758,7 +2000,7 @@ async fn discord_https_reachable(port: u16, auth: Option<(&str, &str)>) -> bool 
         .unwrap_or(false)
 }
 
-fn socks_client(
+pub(crate) fn socks_client(
     socks_port: u16,
     auth: Option<(&str, &str)>,
     timeout_secs: u64,
@@ -1781,6 +2023,138 @@ fn socks_client(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn quality_node(host: &str, country: &str, network: &str) -> VpnGateServer {
+        VpnGateServer {
+            hostname: host.into(),
+            ip: "198.51.100.10".into(),
+            ping_ms: 1,
+            speed_bps: 1_000_000_000,
+            country_long: country.into(),
+            country_short: country.into(),
+            openvpn: crate::vpngate::OpenVpnConfig {
+                server: "198.51.100.10".into(),
+                server_port: 443,
+                network: network.into(),
+                data_ciphers: vec!["AES-128-GCM".into()],
+                auth: "SHA256".into(),
+                ca_pem: String::new(),
+                client_cert_pem: String::new(),
+                client_key_pem: String::new(),
+            },
+        }
+    }
+
+    #[test]
+    fn measured_routes_reward_stability_keep_country_choice_and_fallback_order() {
+        let nodes = vec![
+            quality_node("spiky", "US", "tcp"),
+            quality_node("stable", "US", "udp"),
+            quality_node("other", "AR", "udp"),
+        ];
+        let stats = HashMap::from([
+            (
+                "spiky".into(),
+                ProbeStats::from_samples(&[Some(10), Some(50), Some(600)]),
+            ),
+            (
+                "stable".into(),
+                ProbeStats::from_samples(&[Some(80), Some(81), Some(82)]),
+            ),
+            ("other".into(), ProbeStats::from_samples(&[Some(20); 3])),
+        ]);
+        let mut ranked = nodes.clone();
+        order_by_route_quality(&mut ranked, &stats, "US");
+        assert_eq!(ranked[0].hostname, "stable");
+        order_by_route_quality(&mut ranked, &stats, "AUTO");
+        assert_eq!(ranked[0].hostname, "other");
+        let mut fallback = nodes.clone();
+        order_by_route_quality(&mut fallback, &HashMap::new(), "AUTO");
+        assert_eq!(fallback, nodes);
+        let mut flaky = nodes.clone();
+        order_by_route_quality(
+            &mut flaky,
+            &HashMap::from([(
+                "spiky".into(),
+                ProbeStats::from_samples(&[Some(1), None, None]),
+            )]),
+            "AUTO",
+        );
+        assert_eq!(flaky, nodes);
+    }
+
+    #[test]
+    fn shortlist_explores_other_countries_without_duplicating_hosts() {
+        let nodes = vec![
+            quality_node("a", "JP", "tcp"),
+            quality_node("b", "JP", "tcp"),
+            quality_node("c", "JP", "tcp"),
+            quality_node("d", "AR", "udp"),
+        ];
+        let short = candidate_shortlist(&nodes, 3);
+        assert_eq!(
+            short
+                .iter()
+                .map(|s| s.hostname.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "d"]
+        );
+        assert_eq!(candidate_shortlist(&nodes, 10).len(), 4);
+    }
+
+    #[tokio::test]
+    async fn network_change_invalidates_measurements_but_does_not_disconnect() {
+        let manager = TunnelManager::new();
+        manager
+            .observe_network_hint(Some("192.0.2.1".parse().unwrap()))
+            .await;
+        let stats = ProbeStats::from_samples(&[Some(30); 3]);
+        {
+            let mut state = manager.inner.lock().await;
+            state
+                .measured
+                .insert("node".into(), (Instant::now(), stats.clone()));
+            state
+                .route_measured
+                .insert("node".into(), (Instant::now(), stats));
+            state.history.record("node", None, 100);
+            state.state = TunnelState::Connecting {
+                step: "unchanged".into(),
+            };
+        }
+        manager
+            .observe_network_hint(Some("192.0.2.1".parse().unwrap()))
+            .await;
+        assert_eq!(manager.inner.lock().await.measured.len(), 1);
+        manager
+            .observe_network_hint(Some("192.0.2.2".parse().unwrap()))
+            .await;
+        let state = manager.inner.lock().await;
+        assert!(state.measured.is_empty() && state.route_measured.is_empty());
+        assert_eq!(state.history.servers["node"].consecutive_failures, 0);
+        assert!(matches!(state.state, TunnelState::Connecting { .. }));
+    }
+
+    #[tokio::test]
+    async fn cancelling_candidate_comparison_keeps_active_state_and_reaps_probe_processes() {
+        let manager = TunnelManager::new();
+        manager.cancel_pending();
+        let dir = tempfile::tempdir().unwrap();
+        let mut nodes = vec![quality_node("test", "US", "tcp")];
+        let result = manager
+            .compare_candidate_routes(
+                &mut nodes,
+                &dir.path().join("missing-engine"),
+                dir.path(),
+                dir.path(),
+                "AUTO",
+                0,
+            )
+            .await;
+        assert!(result.unwrap_err().contains("cancelada"));
+        assert!(manager.inner.lock().await.active.is_none());
+        assert_eq!(manager.state().await, TunnelState::Disconnected);
+    }
 
     fn sleeping_command() -> Command {
         #[cfg(windows)]

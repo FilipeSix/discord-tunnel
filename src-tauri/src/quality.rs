@@ -29,6 +29,48 @@ pub struct ServerHistory {
 const MAX_HISTORY_ENTRIES: usize = 256;
 const MAX_HISTORY_BYTES: u64 = 512 * 1024;
 
+/// TCP/HTTPS request timings, never UDP packet-loss or voice jitter measurements.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProbeStats {
+    pub median_ms: Option<u64>,
+    pub variation_ms: Option<u64>,
+    pub successful_samples: u32,
+    pub failed_samples: u32,
+}
+
+impl ProbeStats {
+    pub fn from_samples(samples: &[Option<u64>]) -> Self {
+        let mut times: Vec<u64> = samples.iter().flatten().copied().collect();
+        times.sort_unstable();
+        Self {
+            median_ms: times.get(times.len() / 2).copied(),
+            variation_ms: times.first().zip(times.last()).map(|(lo, hi)| hi - lo),
+            successful_samples: times.len() as u32,
+            failed_samples: (samples.len() - times.len()) as u32,
+        }
+    }
+
+    pub fn score(&self) -> Option<u64> {
+        self.median_ms.map(|ms| {
+            ms.saturating_add(self.variation_ms.unwrap_or(0) / 2)
+                .saturating_add(u64::from(self.failed_samples) * 250)
+        })
+    }
+
+    pub fn materially_slower_than(&self, baseline: &Self) -> bool {
+        if self.successful_samples < 2 || baseline.successful_samples < 2 {
+            return false;
+        }
+        match (self.median_ms, baseline.median_ms) {
+            (Some(now), Some(before)) => {
+                now > before.saturating_mul(2) && now > before.saturating_add(150)
+            }
+            _ => false,
+        }
+    }
+}
+
 impl ServerHistory {
     pub fn load(path: &Path) -> Self {
         let Ok(meta) = std::fs::metadata(path) else {
@@ -105,11 +147,7 @@ impl ServerHistory {
         ranked.sort_by_key(|s| {
             let r = self.servers.get(&s.hostname);
             let fresh = r.filter(|r| now.saturating_sub(r.updated_at) < 86400);
-            let latency = measured
-                .get(&s.hostname)
-                .copied()
-                .or_else(|| fresh.and_then(|r| r.latency_ms))
-                .unwrap_or(800);
+            let latency = measured.get(&s.hostname).copied().unwrap_or(800);
             let penalty = fresh
                 .map(|r| u64::from(r.consecutive_failures) * 250)
                 .unwrap_or(0);
@@ -131,6 +169,29 @@ impl ServerHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn repeated_samples_penalize_variation_and_failures_without_claiming_udp_loss() {
+        let stable = ProbeStats::from_samples(&[Some(80), Some(82), Some(81)]);
+        let spiky = ProbeStats::from_samples(&[Some(20), Some(50), Some(500)]);
+        let flaky = ProbeStats::from_samples(&[Some(20), None, None]);
+        assert_eq!(stable.median_ms, Some(81));
+        assert_eq!(stable.variation_ms, Some(2));
+        assert!(stable.score() < spiky.score());
+        assert!(stable.score() < flaky.score());
+        let silent = ProbeStats::from_samples(&[None, None, None]);
+        assert_eq!(silent.score(), None);
+        assert_eq!(silent.failed_samples, 3);
+    }
+
+    #[test]
+    fn degradation_requires_material_change_and_enough_observations() {
+        let baseline = ProbeStats::from_samples(&[Some(80); 3]);
+        assert!(!ProbeStats::from_samples(&[Some(120); 3]).materially_slower_than(&baseline));
+        assert!(ProbeStats::from_samples(&[Some(400); 3]).materially_slower_than(&baseline));
+        assert!(
+            !ProbeStats::from_samples(&[Some(900), None, None]).materially_slower_than(&baseline)
+        );
+    }
     #[test]
     fn failed_nodes_cool_down_and_success_restores_them() {
         let mut h = ServerHistory::default();

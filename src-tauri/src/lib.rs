@@ -12,6 +12,7 @@ pub mod job_object;
 #[path = "linux/bootstrap.rs"]
 pub mod linux_bootstrap;
 pub mod manual_discord;
+pub mod network_quality;
 pub mod private_fs;
 pub mod quality;
 pub mod session_secrets;
@@ -685,6 +686,7 @@ pub struct ProfileTestResult {
     pub latency_ms: Option<u64>,
     pub country: Option<String>,
     pub error: Option<String>,
+    pub quality: Option<quality::ProbeStats>,
 }
 
 fn cleanup_removed_keyring_profiles(previous: &AppSettings, next: &AppSettings) {
@@ -727,6 +729,7 @@ async fn test_wireguard_profile(
             .connect(&settings, &state.binaries_dir, &rt, false, None, |_| {}),
     )
     .await;
+    let quality = state.profile_probe.route_quality().await;
     state.profile_probe.disconnect().await;
     Ok(match result {
         Ok(Ok(TunnelState::Connected {
@@ -738,18 +741,21 @@ async fn test_wireguard_profile(
             latency_ms: Some(latency_ms),
             country: Some(country),
             error: None,
+            quality: Some(quality),
         },
         Ok(Err(error)) => ProfileTestResult {
             profile_id: id,
             latency_ms: None,
             country: None,
             error: Some(diagnostics::sanitize_logs(vec![error]).join("\n")),
+            quality: None,
         },
         _ => ProfileTestResult {
             profile_id: id,
             latency_ms: None,
             country: None,
             error: Some("Tempo esgotado ao testar perfil (40 s).".into()),
+            quality: None,
         },
     })
 }
