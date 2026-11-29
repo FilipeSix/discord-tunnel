@@ -71,7 +71,7 @@ export function StatusPanel({
             <strong className="metric-val">{state.exitIp}</strong>
           </div>
           <div>
-            <span className="metric-key">Latência aprox.</span>
+            <span className="metric-key">Latência de teste HTTPS</span>
             <strong className="metric-val">{state.latencyMs} ms</strong>
           </div>
           <div>

@@ -227,10 +227,10 @@ describe('Discord Tunnel App', () => {
     await screen.findByText(/Discord \(rodando\)/i);
     fireEvent.click(screen.getByRole('button', { name: /Importar \.conf/i }));
     fireEvent.click(screen.getAllByRole('button', { name: /^testar$/i })[0]);
-    await screen.findByText('90 ms · US');
+    await screen.findByText('90 ms HTTPS · US');
     fireEvent.click(screen.getAllByRole('button', { name: /^testar$/i })[1]);
-    await screen.findByText('40 ms · US');
-    fireEvent.click(screen.getByRole('button', { name: /Usar menor latência/i }));
+    await screen.findByText('40 ms HTTPS · US');
+    fireEvent.click(screen.getByRole('button', { name: /Usar melhor resultado/i }));
     await waitFor(() => expect(api.selectWireguardProfile).toHaveBeenCalledWith('b', false));
     expect(api.connect).not.toHaveBeenCalled();
   });
