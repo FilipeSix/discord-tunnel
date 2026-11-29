@@ -102,6 +102,12 @@ jobs:
 
           Os pacotes são os mesmos bytes da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422), com nomes de download simplificados e checksums regenerados após a renomeação. Fonte: `f456b8140381e3a524922e59d002e55abe45a9e0`. Não houve recompilação; a attestation deste workflow registra a preparação/publicação dos artefatos verificados.
           NOTES
+          # A released preview may have gained native Arch assets afterwards.
+          # Do not overwrite its manifest or remove those downloads on a retry.
+          if gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null | grep -Fxq false; then
+            echo 'Preview already public; keeping its verified published assets.'
+            exit 0
+          fi
           if gh api "repos/$GH_REPO/git/ref/tags/$TAG" > existing-tag.json 2>/dev/null; then
             jq -e --arg sha "$SOURCE_SHA" '.object.type == "commit" and .object.sha == $sha' existing-tag.json
           fi
