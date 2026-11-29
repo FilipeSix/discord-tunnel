@@ -1,66 +1,47 @@
-//! Store profile contents in the session Secret Service; settings contain only
-//! opaque item IDs. A missing/locked keyring is an error, never a plaintext fallback.
-use crate::job_object::PlatformCommandExt;
+//! Only opaque references are persisted. Never fall back to a file-based secret.
 use base64::Engine;
-use std::{
-    io::{Read, Write},
-    process::{Command, Stdio},
-    time::{Duration, Instant},
-};
+use secret_service::{EncryptionType, SecretService};
+use std::{collections::HashMap, future::Future, time::Duration};
 
 const PREFIX: &str = "secret-service:";
-const TOOL: &str = "/usr/bin/secret-tool";
-const MAX_OUTPUT: usize = 512 * 1024;
-
-fn secret_tool(args: &[&str], input: Option<Vec<u8>>) -> Result<Vec<u8>, String> {
-    let mut child = Command::new(TOOL).args(args).creation_flags(0).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null())
-        .spawn().map_err(|_| "Instale libsecret e ative um chaveiro compatível com Secret Service (GNOME Keyring ou KeePassXC).".to_string())?;
-    let mut stdin = child.stdin.take().unwrap();
-    let writer = std::thread::spawn(move || {
-        if let Some(data) = input {
-            stdin.write_all(&data)?;
-        }
-        Ok::<_, std::io::Error>(())
-    });
-    let stdout = child.stdout.take().unwrap();
-    let reader = std::thread::spawn(move || {
-        let mut bytes = vec![];
-        stdout
-            .take((MAX_OUTPUT + 1) as u64)
-            .read_to_end(&mut bytes)?;
-        Ok::<_, std::io::Error>(bytes)
-    });
-    let deadline = Instant::now() + Duration::from_secs(25);
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(50)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let written = writer.join().ok().and_then(Result::ok).is_some();
-    let bytes = reader
-        .join()
-        .map_err(|_| "Falha ao consultar o chaveiro.")?
-        .map_err(|_| "Falha ao ler o chaveiro.")?;
-    if !written || !status.map(|s| s.success()).unwrap_or(false) || bytes.len() > MAX_OUTPUT {
-        return Err("Não foi possível acessar o perfil no chaveiro. Desbloqueie o chaveiro da sessão ou importe o .conf novamente.".into());
-    }
-    Ok(bytes)
-}
+const KEYRING_ERROR: &str = "Não foi possível acessar o chaveiro da sessão. Ative e desbloqueie GNOME Keyring, KWallet com Secret Service ou KeePassXC com integração Secret Service. A chave privada não será salva em texto plano.";
 
 fn item_id(stored: &str) -> Result<&str, String> {
-    let id = stored.strip_prefix(PREFIX).ok_or(
-        "O perfil pertence ao Windows ou a outra instalação. Importe o .conf novamente no Linux.",
-    )?;
+    let id = stored
+        .strip_prefix(PREFIX)
+        .ok_or("O perfil pertence a outra instalação. Importe o .conf novamente no Linux.")?;
     if id.len() != 32 || !id.bytes().all(|b| b.is_ascii_hexdigit()) {
         return Err("Referência de perfil inválida.".into());
     }
     Ok(id)
+}
+
+// Commands may already be inside Tokio. A separate runtime avoids nested block_on.
+fn keyring<T, F>(operation: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<T, String>> + Send + 'static,
+{
+    std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|_| KEYRING_ERROR.to_string())?;
+        rt.block_on(async {
+            tokio::time::timeout(Duration::from_secs(25), operation)
+                .await
+                .map_err(|_| KEYRING_ERROR.to_string())?
+        })
+    })
+    .join()
+    .map_err(|_| KEYRING_ERROR.to_string())?
+}
+
+fn attributes(id: &str) -> HashMap<&str, &str> {
+    HashMap::from([
+        ("application", "com.discordtunnel.desktop"),
+        ("profile", id),
+    ])
 }
 
 pub fn protect_secret(plaintext: &str) -> Result<String, String> {
@@ -68,58 +49,84 @@ pub fn protect_secret(plaintext: &str) -> Result<String, String> {
         return Ok(String::new());
     }
     let id = crate::tunnel::random_hex_token(16)?;
+    // Preserve the preview's secret-tool encoding for existing keyring items.
     let encoded = base64::engine::general_purpose::STANDARD.encode(plaintext.as_bytes());
-    secret_tool(
-        &[
-            "store",
-            "--label=Discord Tunnel — perfil WireGuard",
-            "application",
-            "com.discordtunnel.desktop",
-            "profile",
-            &id,
-        ],
-        Some(encoded.into_bytes()),
-    )?;
-    Ok(format!("{PREFIX}{id}"))
+    keyring(async move {
+        let ss = SecretService::connect(EncryptionType::Dh)
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        let collection = ss
+            .get_default_collection()
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        if collection.is_locked().await.map_err(|_| KEYRING_ERROR)? {
+            collection.unlock().await.map_err(|_| KEYRING_ERROR)?;
+        }
+        collection
+            .create_item(
+                "Discord Tunnel - perfil WireGuard",
+                attributes(&id),
+                encoded.as_bytes(),
+                false,
+                "text/plain",
+            )
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        Ok(format!("{PREFIX}{id}"))
+    })
 }
 
 pub fn unprotect_secret(stored: &str) -> Result<String, String> {
     if stored.is_empty() {
         return Ok(String::new());
     }
-    let id = item_id(stored)?;
-    let bytes = secret_tool(
-        &[
-            "lookup",
-            "application",
-            "com.discordtunnel.desktop",
-            "profile",
-            id,
-        ],
-        None,
-    )?;
+    let id = item_id(stored)?.to_owned();
+    let bytes = keyring(async move {
+        let ss = SecretService::connect(EncryptionType::Dh)
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        let items = ss
+            .search_items(attributes(&id))
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        let item = items
+            .unlocked
+            .first()
+            .or(items.locked.first())
+            .ok_or(KEYRING_ERROR)?;
+        if item.is_locked().await.map_err(|_| KEYRING_ERROR)? {
+            item.unlock().await.map_err(|_| KEYRING_ERROR)?;
+        }
+        let bytes = item.get_secret().await.map_err(|_| KEYRING_ERROR)?;
+        if bytes.len() > 512 * 1024 {
+            return Err(KEYRING_ERROR.into());
+        }
+        Ok(bytes)
+    })?;
     let encoded = std::str::from_utf8(&bytes)
-        .map_err(|_| "Perfil corrompido no chaveiro.")?
+        .map_err(|_| KEYRING_ERROR)?
         .trim();
     let raw = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|_| "Perfil corrompido no chaveiro.")?;
-    String::from_utf8(raw).map_err(|_| "Perfil corrompido no chaveiro.".into())
+        .map_err(|_| KEYRING_ERROR)?;
+    String::from_utf8(raw).map_err(|_| KEYRING_ERROR.into())
 }
 
 pub fn delete_secret(stored: &str) -> Result<(), String> {
-    let id = item_id(stored)?;
-    secret_tool(
-        &[
-            "clear",
-            "application",
-            "com.discordtunnel.desktop",
-            "profile",
-            id,
-        ],
-        None,
-    )
-    .map(|_| ())
+    let id = item_id(stored)?.to_owned();
+    keyring(async move {
+        let ss = SecretService::connect(EncryptionType::Dh)
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        let items = ss
+            .search_items(attributes(&id))
+            .await
+            .map_err(|_| KEYRING_ERROR)?;
+        for item in items.unlocked.iter().chain(items.locked.iter()) {
+            item.delete().await.map_err(|_| KEYRING_ERROR)?;
+        }
+        Ok(())
+    })
 }
 
 #[cfg(test)]
@@ -127,9 +134,13 @@ mod tests {
     use super::*;
     #[test]
     fn refuses_foreign_profiles_and_untrusted_keyring_attributes() {
-        assert!(item_id("dpapi:foreign").is_err());
-        assert!(item_id("[Interface]\nPrivateKey=secret").is_err());
-        assert!(item_id("secret-service:--help").is_err());
+        for bad in [
+            "dpapi:foreign",
+            "[Interface]\nPrivateKey=secret",
+            "secret-service:--help",
+        ] {
+            assert!(item_id(bad).is_err());
+        }
         assert!(item_id("secret-service:0123456789abcdef0123456789abcdef").is_ok());
     }
     #[test]

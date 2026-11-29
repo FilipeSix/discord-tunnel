@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use crate::vpngate::OpenVpnConfig;
 use crate::wireguard::WireGuardConfig;
 
+#[cfg(not(target_os = "linux"))]
 pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "Discord.exe",
     "discord.exe",
@@ -15,7 +16,18 @@ pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "discordsystemhelper.exe",
 ];
 
+#[cfg(not(target_os = "linux"))]
 pub const DISCORD_UPDATE_PATH_REGEX: &str = r"(?i)\\Discord(PTB|Canary)?\\Update\.exe$";
+#[cfg(target_os = "linux")]
+pub const DISCORD_PROCESS_NAMES: &[&str] = &[
+    "Discord",
+    "DiscordPTB",
+    "DiscordCanary",
+    "vesktop",
+    "Vesktop",
+];
+#[cfg(target_os = "linux")]
+pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?/|^/snap/discord/|^/app/discord/|/[Vv]esktop/";
 
 pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
     "discord.com",

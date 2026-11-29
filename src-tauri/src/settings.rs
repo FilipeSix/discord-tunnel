@@ -16,10 +16,23 @@ pub enum TransportMode {
 }
 
 pub fn validate_transport(transport: TransportMode) -> Result<(), String> {
-    if !cfg!(windows) && transport == TransportMode::Tun {
-        return Err("O TUN ainda não está disponível no Linux. Use Proxy leve.".into());
+    if transport == TransportMode::Tun {
+        if let Some(reason) = tun_unavailable_reason() {
+            return Err(reason);
+        }
     }
     Ok(())
+}
+
+pub fn tun_unavailable_reason() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::tun_helper::unavailable_reason()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
 }
 
 fn default_true() -> bool {
@@ -81,6 +94,22 @@ pub fn load_settings(path: &Path) -> AppSettings {
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    let opaque =
+        |s: &str| s.is_empty() || s.starts_with("dpapi:") || s.starts_with("secret-service:");
+    if settings
+        .wireguard_conf_raw
+        .as_deref()
+        .is_some_and(|s| !opaque(s))
+        || settings
+            .wireguard_profiles
+            .iter()
+            .any(|p| !opaque(&p.encrypted_conf))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Um perfil deve ser protegido pelo chaveiro antes de salvar.",
+        ));
+    }
     if let Some(parent) = path.parent() {
         crate::private_fs::create_private_dir(parent)?;
     }
@@ -100,7 +129,7 @@ mod tests {
         assert!(validate_transport(TransportMode::Proxy).is_ok());
         assert_eq!(
             validate_transport(TransportMode::Tun).is_ok(),
-            cfg!(windows)
+            tun_unavailable_reason().is_none()
         );
     }
 
@@ -123,7 +152,7 @@ mod tests {
             transport: TransportMode::Tun,
             country: "US".to_string(),
             auto_restart_discord: false,
-            wireguard_conf_raw: Some("[Interface]\nPrivateKey=x=".to_string()),
+            wireguard_conf_raw: Some("dpapi:encrypted-test-fixture".to_string()),
             wireguard_label: Some("us-free-01.conf".to_string()),
             auto_reconnect: false,
             start_with_windows: true,

@@ -8,6 +8,7 @@ export interface HealthSnapshot { status: 'idle' | 'healthy' | 'degraded'; messa
 export interface AppSettings {
   platform?: 'windows' | 'linux';
   tunAvailable?: boolean;
+  tunUnavailableReason?: string | null;
   mode: TunnelMode;
   transport: TransportMode;
   country: string;
@@ -50,6 +51,7 @@ export type TunnelState =
   | { status: 'error'; message: string };
 
 export interface DiscordInstallation {
+  kind?: 'native' | 'wrapper' | 'flatpak' | 'snap';
   channel: string;
   exeName: string;
   exePath: string;

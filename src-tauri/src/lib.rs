@@ -7,11 +7,14 @@ pub mod discord;
 pub mod dpapi;
 #[cfg_attr(target_os = "linux", path = "linux/process.rs")]
 pub mod job_object;
+#[cfg(target_os = "linux")]
+#[path = "linux/bootstrap.rs"]
+pub mod linux_bootstrap;
 pub mod private_fs;
 pub mod quality;
 pub mod settings;
 pub mod singbox_config;
-#[cfg(windows)]
+#[cfg_attr(target_os = "linux", path = "linux/tun_helper.rs")]
 pub mod tun_helper;
 pub mod tun_protocol;
 pub mod tunnel;
@@ -50,6 +53,7 @@ const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
 pub struct PublicAppSettings {
     pub platform: String,
     pub tun_available: bool,
+    pub tun_unavailable_reason: Option<String>,
     pub mode: TunnelMode,
     pub transport: TransportMode,
     pub country: String,
@@ -74,7 +78,8 @@ impl From<&AppSettings> for PublicAppSettings {
     fn from(s: &AppSettings) -> Self {
         Self {
             platform: std::env::consts::OS.into(),
-            tun_available: cfg!(windows),
+            tun_available: settings::tun_unavailable_reason().is_none(),
+            tun_unavailable_reason: settings::tun_unavailable_reason(),
             mode: s.mode,
             transport: s.transport,
             country: s.country.clone(),
@@ -748,7 +753,7 @@ pub fn run() {
             cleanup_stale_runtime_files(&runtime_dir.join("profile-probe"));
             let binaries_dir = resolve_binaries_dir(app.handle());
             let mut initial_settings = load_settings(&settings_path);
-            if !cfg!(windows) {
+            if settings::validate_transport(initial_settings.transport).is_err() {
                 initial_settings.transport = TransportMode::Proxy;
             }
             initial_settings.start_with_windows = is_windows_autostart_enabled();
@@ -762,6 +767,16 @@ pub fn run() {
                     if let Ok(encrypted) = protect_secret(raw) {
                         initial_settings.wireguard_conf_raw = Some(encrypted);
                         let _ = persist_settings(&settings_path, &initial_settings);
+                    } else {
+                        initial_settings.wireguard_conf_raw = None;
+                        initial_settings.wireguard_label = None;
+                        // Remove a legacy plaintext copy even when no keyring is
+                        // available. Re-import from the user's original .conf.
+                        initial_settings.wireguard_profiles.retain(|p| {
+                            p.encrypted_conf.starts_with("dpapi:")
+                                || p.encrypted_conf.starts_with("secret-service:")
+                        });
+                        persist_settings(&settings_path, &initial_settings)?;
                     }
                 }
             }
@@ -982,12 +997,16 @@ mod tests {
                 exe_name: "Discord.exe".to_string(),
                 exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
                 running: false,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord PTB".to_string(),
                 exe_name: "DiscordPTB.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordPTB\\DiscordPTB.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
         ];
         assert_eq!(
@@ -1005,18 +1024,24 @@ mod tests {
                 exe_name: "Discord.exe".to_string(),
                 exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord PTB".to_string(),
                 exe_name: "DiscordPTB.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordPTB\\DiscordPTB.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord Canary".to_string(),
                 exe_name: "DiscordCanary.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordCanary\\DiscordCanary.exe"),
                 running: false,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
         ];
         let targets = pick_targets_for_restart(&installs);
@@ -1028,6 +1053,8 @@ mod tests {
             exe_name: "Discord.exe".to_string(),
             exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
             running: false,
+            #[cfg(target_os = "linux")]
+            kind: discord::InstallationKind::Native,
         }];
         assert_eq!(pick_targets_for_restart(&stopped).len(), 1);
         assert!(pick_targets_for_restart(&[]).is_empty());

@@ -1,16 +1,27 @@
-name: Linux Preview
+name: Linux Multi-Distro
 
 on:
   pull_request:
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
 jobs:
-  linux:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 40
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 55
     env:
       CARGO_BUILD_JOBS: 2
       APPIMAGE_EXTRACT_AND_RUN: '1'
@@ -35,12 +46,14 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: linux-x64-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs') }}
-          restore-keys: linux-x64-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-
+          key: linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs', 'src-tauri/build.rs') }}
+          restore-keys: |
+            linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            linux-22-${{ matrix.arch }}-rust-
       - name: Install Linux desktop dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl file libxdo-dev libssl-dev librsvg2-dev libayatana-appindicator3-dev patchelf libsecret-tools gnome-keyring dbus-x11 xvfb desktop-file-utils
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl file libxdo-dev librsvg2-dev libayatana-appindicator3-dev patchelf gnome-keyring dbus-x11 xvfb desktop-file-utils rpm libfuse2 perl policykit-1 iproute2
       - run: pnpm install --frozen-lockfile
       - name: Download pinned Linux sidecar and verify SHA-256
         run: bash scripts/download-sidecars-linux.sh
@@ -55,17 +68,25 @@ jobs:
             printf "ci-session-keyring" | gnome-keyring-daemon --unlock --components=secrets
             cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib
           '
-      - name: Build AppImage and Debian package
-        run: pnpm tauri build --bundles appimage,deb -- --locked
+      - name: Stage the fixed Polkit helper
+        run: bash scripts/stage-linux-helper.sh
+      - name: Build AppImage, Debian and RPM packages
+        run: pnpm tauri build --bundles appimage,deb,rpm -- --locked
+      - name: Verify ABI and vendored TLS
+        run: |
+          ! readelf -d src-tauri/target/release/discord-tunnel | grep -E 'NEEDED.*lib(ssl|crypto)\.so'
+          python3 scripts/check-linux-abi.py src-tauri/target/release/discord-tunnel src-tauri/target/release/discord-tunnel-helper
+      - name: Inspect installed package layout
+        run: bash scripts/check-linux-packages.sh
       - name: Smoke test desktop startup
         run: |
           image=$(find "$PWD/src-tauri/target/release/bundle/appimage" -maxdepth 1 -name '*.AppImage' -print -quit)
           test -n "$image"
           "$image" --appimage-extract > /dev/null
-          test -x squashfs-root/usr/bin/sing-box
-          squashfs-root/usr/bin/sing-box version
+          test -x squashfs-root/usr/bin/discord-tunnel-sing-box
+          squashfs-root/usr/bin/discord-tunnel-sing-box version
           set +e
-          dbus-run-session -- xvfb-run -a timeout 15s "$image" > linux-startup.log 2>&1
+          dbus-run-session -- xvfb-run -a timeout 15s "$image" --software-render > linux-startup.log 2>&1
           status=$?
           set -e
           cat linux-startup.log
@@ -75,11 +96,12 @@ jobs:
           mkdir -p linux-artifacts
           cp src-tauri/target/release/bundle/appimage/*.AppImage linux-artifacts/
           cp src-tauri/target/release/bundle/deb/*.deb linux-artifacts/
+          cp src-tauri/target/release/bundle/rpm/*.rpm linux-artifacts/
           cd linux-artifacts
-          sha256sum -- *.AppImage *.deb > SHA256SUMS.txt
+          sha256sum -- *.AppImage *.deb *.rpm > SHA256SUMS-${{ matrix.arch }}.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: linux-x64-preview
+          name: linux-${{ matrix.arch }}-preview
           path: linux-artifacts/*
           if-no-files-found: error
       - name: Save Linux Rust cache
@@ -90,4 +112,45 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             src-tauri/target
-          key: linux-x64-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs') }}
+          key: linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs', 'src-tauri/build.rs') }}
+
+  test-windows:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs') }}
+          restore-keys: windows-rust-
+      - run: pnpm install --frozen-lockfile
+      - shell: pwsh
+        run: ./scripts/download-sidecars.ps1
+      - shell: pwsh
+        run: |
+          pnpm typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm tauri build -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

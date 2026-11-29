@@ -1,11 +1,25 @@
 {
   "bundle": {
-    "targets": ["appimage", "deb"],
+    "targets": ["appimage", "deb", "rpm"],
     "category": "Utility",
+    "externalBin": ["binaries/discord-tunnel-sing-box"],
     "shortDescription": "Uma rota dedicada ao Discord",
     "linux": {
       "deb": {
-        "depends": ["libsecret-tools"]
+        "depends": ["policykit-1"],
+        "files": {
+          "/usr/lib/discord-tunnel/tun-helper": "target/linux-package/tun-helper",
+          "/usr/lib/discord-tunnel/sing-box": "target/linux-package/sing-box",
+          "/usr/share/polkit-1/actions/com.discordtunnel.desktop.tun.policy": "../packaging/linux/com.discordtunnel.desktop.tun.policy"
+        }
+      },
+      "rpm": {
+        "depends": ["polkit", "(libayatana-appindicator3.so.1()(64bit) or libappindicator3.so.1()(64bit))"],
+        "files": {
+          "/usr/lib/discord-tunnel/tun-helper": "target/linux-package/tun-helper",
+          "/usr/lib/discord-tunnel/sing-box": "target/linux-package/sing-box",
+          "/usr/share/polkit-1/actions/com.discordtunnel.desktop.tun.policy": "../packaging/linux/com.discordtunnel.desktop.tun.policy"
+        }
       }
     }
   }

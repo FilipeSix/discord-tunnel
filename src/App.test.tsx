@@ -97,7 +97,7 @@ describe('Discord Tunnel App', () => {
     const defaults = await api.getSettings();
     api.getSettings = vi.fn(async () => ({ ...defaults, platform: 'linux' as const, tunAvailable: false }));
     render(<App api={api} />);
-    await screen.findByText(/Linux: Proxy leve disponível/);
+    await screen.findByText(/Linux: TUN disponível/);
     expect(screen.getByRole('option', { name: /TUN.*indisponível no Linux/ })).toBeDisabled();
     fireEvent.click(screen.getByText('Preferências'));
     const startup = screen.getByRole('checkbox', { name: /Iniciar com a sessão/ });

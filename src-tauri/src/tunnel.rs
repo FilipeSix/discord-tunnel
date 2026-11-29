@@ -31,13 +31,11 @@ use crate::dpapi::unprotect_secret;
 use crate::job_object::KillOnCloseJob;
 use crate::quality::{now_secs, ServerHistory};
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
-#[cfg(windows)]
 use crate::singbox_config::ProbeConfig;
 use crate::singbox_config::{build_singbox_config, SingboxMode};
 #[cfg(windows)]
 use crate::tun_helper::elevated_runtime_dir;
 use crate::tun_protocol::TunEndpointPayload;
-#[cfg(windows)]
 use crate::tun_protocol::TunHelperRequest;
 use crate::vpngate::{is_public_unicast_ip, parse_vpngate_csv, VpnGateServer};
 use crate::wireguard::parse_wireguard_conf;
@@ -255,7 +253,15 @@ pub fn find_singbox_binary(binaries_dir: &Path) -> Result<PathBuf, String> {
     ];
     #[cfg(target_os = "linux")]
     let candidates = [
-        binaries_dir.join("sing-box-x86_64-unknown-linux-gnu"),
+        binaries_dir.join(format!(
+            "discord-tunnel-sing-box-{}-unknown-linux-gnu",
+            std::env::consts::ARCH
+        )),
+        binaries_dir.join("discord-tunnel-sing-box"),
+        binaries_dir.join(format!(
+            "sing-box-{}-unknown-linux-gnu",
+            std::env::consts::ARCH
+        )),
         binaries_dir.join("sing-box"),
     ];
     for c in candidates {
@@ -314,6 +320,8 @@ impl Drop for OwnedWinHandle {
 }
 
 enum ActiveProcess {
+    #[cfg(target_os = "linux")]
+    LinuxTun(crate::tun_helper::Session),
     Direct {
         child: Child,
         _job: KillOnCloseJob,
@@ -341,6 +349,8 @@ struct HealthProbe {
 impl ActiveProcess {
     fn terminate(&mut self) {
         match self {
+            #[cfg(target_os = "linux")]
+            ActiveProcess::LinuxTun(session) => session.stop(),
             ActiveProcess::Direct {
                 child,
                 session_files,
@@ -369,6 +379,8 @@ impl ActiveProcess {
 
     fn has_exited(&mut self) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            ActiveProcess::LinuxTun(session) => session.exited(),
             ActiveProcess::Direct { child, .. } => child.try_wait().ok().flatten().is_some(),
             #[cfg(windows)]
             ActiveProcess::ElevatedTun { process_handle, .. } => process_handle.is_signaled(),
@@ -1383,21 +1395,6 @@ impl TunnelManager {
         reported_ping_ms: Option<u64>,
         gen: u64,
     ) -> Result<TunnelState, String> {
-        #[cfg(not(windows))]
-        {
-            let _ = (
-                endpoint,
-                resolved_peer_ip,
-                probe_port,
-                mode,
-                server_name,
-                ping_target,
-                reported_ping_ms,
-                gen,
-            );
-            Err("O TUN ainda não está disponível no Linux. Use Proxy leve.".into())
-        }
-        #[cfg(windows)]
         {
             let probe_password = random_hex_token(16)?;
             let probe = ProbeConfig {
@@ -1411,6 +1408,7 @@ impl TunnelManager {
                 probe: probe.clone(),
             };
 
+            #[cfg(windows)]
             self.inner.lock().await.last_log_path =
                 Some(elevated_runtime_dir().join("singbox-tun.log"));
 
@@ -1447,7 +1445,14 @@ impl TunnelManager {
         gen: u64,
     ) -> Result<TunnelState, String> {
         let mut ready = false;
-        for _ in 0..25 {
+        // Allow time for the Linux desktop authentication agent. Cancellation
+        // remains checked every 400 ms, including while its prompt is visible.
+        let attempts = if cfg!(target_os = "linux") && transport == TransportMode::Tun {
+            300
+        } else {
+            25
+        };
+        for _ in 0..attempts {
             if self.generation.load(Ordering::SeqCst) != gen {
                 active.terminate();
                 return Err("Conexão cancelada.".to_string());
@@ -1639,6 +1644,11 @@ fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProce
     }
 
     Err("Tempo esgotado aguardando o helper TUN elevado responder.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProcess, String> {
+    crate::tun_helper::spawn(req).map(ActiveProcess::LinuxTun)
 }
 
 async fn resolve_peer_ip(host: &str) -> Result<String, String> {

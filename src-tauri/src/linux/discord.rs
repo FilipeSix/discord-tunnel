@@ -14,6 +14,62 @@ pub struct DiscordInstallation {
     pub exe_name: String,
     pub exe_path: PathBuf,
     pub running: bool,
+    #[serde(default)]
+    pub kind: InstallationKind,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum InstallationKind {
+    #[default]
+    Native,
+    Wrapper,
+    Flatpak,
+    Snap,
+}
+
+const FLATPAK_IDS: &[&str] = &[
+    "com.discordapp.Discord",
+    "com.discordapp.DiscordCanary",
+    "dev.vencord.Vesktop",
+];
+
+fn flatpak_command() -> Option<PathBuf> {
+    [
+        "/usr/bin/flatpak",
+        "/bin/flatpak",
+        "/run/current-system/sw/bin/flatpak",
+    ]
+    .iter()
+    .find_map(|p| executable(Path::new(p)))
+}
+
+fn flatpak_pids(tool: &Path, app_id: &str) -> Vec<u32> {
+    if !FLATPAK_IDS.contains(&app_id) {
+        return vec![];
+    }
+    let Ok(output) = Command::new(tool)
+        .args(["ps", "--columns=application,pid"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    else {
+        return vec![];
+    };
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.split_whitespace();
+            if fields.next()? != app_id {
+                return None;
+            }
+            let pid = fields.next()?.parse::<u32>().ok()?;
+            std::fs::metadata(format!("/proc/{pid}"))
+                .ok()
+                .filter(|m| m.uid() == unsafe { libc::geteuid() })
+                .map(|_| pid)
+        })
+        .collect()
 }
 
 pub fn build_proxy_launch_args(port: u16) -> Vec<String> {
@@ -100,11 +156,31 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
         ("Discord Canary", "/opt/discord-canary/DiscordCanary"),
         ("Discord", "/usr/share/discord/Discord"),
         ("Discord", "/usr/share/discord/discord"),
+        ("Discord", "/usr/lib/discord/Discord"),
+        ("Discord", "/usr/lib64/discord/Discord"),
+        ("Discord", "/opt/Discord/Discord"),
+        ("Discord PTB", "/usr/lib/discord-ptb/DiscordPTB"),
+        ("Discord PTB", "/usr/lib64/discord-ptb/DiscordPTB"),
+        ("Discord Canary", "/usr/lib/discord-canary/DiscordCanary"),
+        ("Discord Canary", "/usr/lib64/discord-canary/DiscordCanary"),
+        ("Vesktop", "/usr/lib/vesktop/vesktop"),
+        ("Vesktop", "/opt/Vesktop/vesktop"),
+        ("Vesktop", "/usr/bin/vesktop"),
+        ("Discord", "/run/current-system/sw/bin/discord"),
+        ("Discord PTB", "/run/current-system/sw/bin/discord-ptb"),
+        (
+            "Discord Canary",
+            "/run/current-system/sw/bin/discord-canary",
+        ),
+        ("Discord Snap", "/snap/bin/discord"),
     ]
     .into_iter()
     .map(|(label, path)| (label, PathBuf::from(path)))
     .collect();
     if let Some(home) = std::env::var_os("HOME").map(PathBuf::from) {
+        candidates.push(("Discord", home.join(".local/share/discord/Discord")));
+        candidates.push(("Discord", home.join(".local/opt/Discord/Discord")));
+        candidates.push(("Discord", home.join(".nix-profile/bin/discord")));
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
@@ -136,20 +212,102 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
             .and_then(|mut f| f.read_exact(&mut magic))
             .is_ok()
             && magic == *b"\x7fELF";
-        if !elf || !seen.insert(path.clone()) {
+        let snap = candidate == Path::new("/snap/bin/discord")
+            && Path::new("/snap/discord/current/usr/share/discord/Discord").is_file();
+        let script = magic.starts_with(b"#!");
+        if (!elf && !script) || !seen.insert(path.clone()) {
             continue;
         }
         found.push(DiscordInstallation {
             channel: channel.into(),
             exe_name: path.file_name().unwrap().to_string_lossy().into(),
             running: !exact_pids(&path).is_empty(),
-            exe_path: path,
+            kind: if snap {
+                InstallationKind::Snap
+            } else if script {
+                InstallationKind::Wrapper
+            } else {
+                InstallationKind::Native
+            },
+            exe_path: if snap { candidate } else { path },
         });
+    }
+    // Prefer the real runtime over a wrapper of the same channel. Cached Arch
+    // runtimes remain discoverable and can be stopped by their exact /proc path.
+    let native_channels: HashSet<String> = found
+        .iter()
+        .filter(|i| i.kind == InstallationKind::Native)
+        .map(|i| i.channel.clone())
+        .collect();
+    found.retain(|i| i.kind != InstallationKind::Wrapper || !native_channels.contains(&i.channel));
+    if let Some(tool) = flatpak_command() {
+        let mut roots = vec![PathBuf::from("/var/lib/flatpak/exports/bin")];
+        if let Some(home) = std::env::var_os("HOME") {
+            roots.push(PathBuf::from(home).join(".local/share/flatpak/exports/bin"));
+        }
+        for app_id in FLATPAK_IDS {
+            if let Some(path) = roots.iter().map(|p| p.join(app_id)).find(|p| p.is_file()) {
+                found.push(DiscordInstallation {
+                    channel: format!(
+                        "{} (Flatpak)",
+                        if *app_id == "dev.vencord.Vesktop" {
+                            "Vesktop"
+                        } else if app_id.ends_with("Canary") {
+                            "Discord Canary"
+                        } else {
+                            "Discord"
+                        }
+                    ),
+                    exe_name: (*app_id).into(),
+                    exe_path: path,
+                    running: !flatpak_pids(&tool, app_id).is_empty(),
+                    kind: InstallationKind::Flatpak,
+                });
+            }
+        }
     }
     found
 }
 
 pub fn restart_discord(exe: &Path, socks_port: Option<u16>) -> Result<(), String> {
+    let installation = detect_installations()
+        .into_iter()
+        .find(|i| i.exe_path == exe)
+        .ok_or("A instalação do Discord não está mais disponível.")?;
+    if installation.kind == InstallationKind::Flatpak {
+        let app_id = installation.exe_name.as_str();
+        if !FLATPAK_IDS.contains(&app_id) {
+            return Err("Flatpak não autorizado.".into());
+        }
+        let tool = flatpak_command().ok_or("Flatpak não encontrado.")?;
+        if !flatpak_pids(&tool, app_id).is_empty() {
+            let status = Command::new(&tool)
+                .args(["kill", app_id])
+                .status()
+                .map_err(|_| "Falha ao encerrar o Flatpak.")?;
+            if !status.success() {
+                return Err("Feche o Discord Flatpak e tente novamente.".into());
+            }
+        }
+        return launch(Command::new(tool), &["run", app_id], socks_port);
+    }
+    if installation.kind == InstallationKind::Snap {
+        let runtime = Path::new("/snap/discord/current/usr/share/discord/Discord");
+        stop_native(runtime)?;
+        return launch(Command::new("/snap/bin/discord"), &[], socks_port);
+    }
+    if installation.kind == InstallationKind::Wrapper {
+        // A shell wrapper is not the Electron runtime. Never kill by a guessed
+        // basename or launch a second copy with silently ignored proxy flags.
+        if !exact_pids(exe).is_empty() {
+            return Err("Feche o Discord antes de reiniciar este launcher.".into());
+        }
+    }
+    stop_native(exe)?;
+    launch(Command::new(exe), &[], socks_port)
+}
+
+fn stop_native(exe: &Path) -> Result<(), String> {
     let expected = executable(exe).ok_or("Executável do Discord não encontrado.")?;
     for pid in exact_pids(&expected) {
         // Re-check identity immediately before signaling; never kill by process name.
@@ -171,12 +329,15 @@ pub fn restart_discord(exe: &Path, socks_port: Option<u16>) -> Result<(), String
     if !exact_pids(&expected).is_empty() {
         return Err("O Discord não encerrou. Feche-o manualmente e tente novamente.".into());
     }
-    let mut cmd = Command::new(&expected);
+    Ok(())
+}
+
+fn launch(mut cmd: Command, prefix: &[&str], socks_port: Option<u16>) -> Result<(), String> {
+    cmd.args(prefix);
     if let Some(port) = socks_port {
         cmd.args(build_proxy_launch_args(port));
     }
     let mut child = cmd
-        .current_dir(expected.parent().unwrap())
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())

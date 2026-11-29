@@ -5,6 +5,7 @@ src-tauri/binaries/*.exe
 src-tauri/binaries/*.dll
 src-tauri/binaries/*.zip
 src-tauri/binaries/sing-box-*-unknown-linux-gnu
+src-tauri/binaries/discord-tunnel-sing-box-*-unknown-linux-gnu
 .superpowers/
 release-artifacts/
 *.log

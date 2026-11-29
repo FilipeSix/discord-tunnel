@@ -4,6 +4,11 @@ version = "0.5.0"
 description = "Split tunneling gratuito para Discord no Windows e Linux"
 authors = ["Discord Tunnel"]
 edition = "2021"
+default-run = "discord-tunnel"
+
+[[bin]]
+name = "discord-tunnel-helper"
+path = "src/helper_main.rs"
 
 [lib]
 name = "discord_tunnel_lib"
