@@ -16,6 +16,14 @@ O comando git fetch origin main foi tentado e bloqueado por falta de permissão 
 
 Não foi feito reset --hard, descarte das alterações nem reescrita forçada de histórico.
 
+O script abaixo automatiza a sincronização num terminal normal do Windows, fora desta sessão restrita:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\scripts\sync-local-git.ps1
+```
+
+Ele exige a main e a origem esperada, faz fetch e recusa divergência de histórico. Uma cópia limpa é atualizada por fast-forward. Se houver alterações locais, só alinha HEAD/índice quando todos os arquivos já correspondem ao upstream; caso contrário, lista os caminhos diferentes e para sem substituir arquivos. O teste de integração usa repositórios descartáveis para esses três cenários.
+
 ## Seletor manual do Discord
 
 Em Preferências, “Escolher executável” abre o seletor nativo do sistema. A seleção é validada e salva em customDiscordPath. “Usar detecção automática” remove a preferência.

@@ -103,6 +103,11 @@ jobs:
           installer=$(find "$install_root" -mindepth 2 -maxdepth 2 -name install.sh -print -quit)
           test -n "$installer"
           bash "$installer" --check
+          # Hosted runners deliberately make tool directories writable by the
+          # runner. Use normal root-owned desktop permissions for this test;
+          # the installer must keep rejecting user-writable root destinations.
+          sudo chown root:root /usr/local /usr/local/bin /usr/local/share
+          sudo chmod go-w /usr/local /usr/local/bin /usr/local/share
           sudo bash "$installer"
           test -x /usr/local/bin/discord-tunnel
           cmp /usr/local/bin/discord-tunnel-sing-box /usr/lib/discord-tunnel/sing-box
@@ -167,6 +172,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p arch-output
+          (cd arch-input && for manifest in SHA256SUMS-*.txt; do sha256sum --check "$manifest"; done)
           version=$(node -p 'JSON.parse(require("fs").readFileSync("package.json", "utf8")).version')
           sudo modprobe tun
           sudo install -d -m755 /dev/net
@@ -216,6 +222,9 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - shell: pwsh
         run: ./scripts/download-sidecars.ps1
+      - name: Test non-destructive Git synchronization in disposable repositories
+        shell: pwsh
+        run: ./scripts/test-sync-local-git.ps1
       - shell: pwsh
         run: |
           pnpm typecheck

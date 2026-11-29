@@ -44,6 +44,11 @@ pub fn validate_tun_request(req: &TunHelperRequest) -> Result<(), String> {
         {
             return Err(invalid());
         }
+        // Treat GUI input as untrusted inside the privileged helper too.
+        // A selected Discord path is a routing selector, never a generic path.
+        if crate::manual_discord::validate(p).ok().as_deref() != Some(p) {
+            return Err(invalid());
+        }
     }
     match &req.endpoint {
         TunEndpointPayload::OpenVpn { ovpn } => {
@@ -127,6 +132,17 @@ mod tests {
             req.resolved_peer_ip = ip.into();
             assert!(validate_tun_request(&req).is_err());
         }
+        let mut req = valid.clone();
+        req.custom_discord_path = Some(
+            std::env::current_exe()
+                .unwrap()
+                .to_string_lossy()
+                .into_owned(),
+        );
+        assert!(
+            validate_tun_request(&req).is_err(),
+            "An arbitrary native executable is not a Discord selector"
+        );
         let mut req = valid.clone();
         req.probe.password = "short".into();
         assert!(validate_tun_request(&req).is_err());
