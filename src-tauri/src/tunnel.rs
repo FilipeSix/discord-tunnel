@@ -395,6 +395,8 @@ struct TunnelInner {
     cached_vpngate: Option<(Instant, Vec<VpnGateServer>)>,
     tried_hosts: Vec<String>,
     last_log_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    last_tun_logs: Option<crate::tun_helper::Logs>,
     history: ServerHistory,
     measured: HashMap<String, (Instant, u64)>,
     health_probe: Option<HealthProbe>,
@@ -502,6 +504,8 @@ impl TunnelManager {
                 cached_vpngate: None,
                 tried_hosts: Vec::new(),
                 last_log_path: None,
+                #[cfg(target_os = "linux")]
+                last_tun_logs: None,
                 history,
                 measured: HashMap::new(),
                 health_probe: None,
@@ -580,6 +584,10 @@ impl TunnelManager {
     }
 
     pub async fn recent_logs(&self, max_lines: usize) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(logs) = self.inner.lock().await.last_tun_logs.clone() {
+            return sanitize_logs(logs.snapshot(max_lines));
+        }
         let log_path = self.inner.lock().await.last_log_path.clone();
         match log_path {
             Some(path) => sanitize_logs(read_tail_lines(&path, max_lines)),
@@ -1347,6 +1355,10 @@ impl TunnelManager {
         let log_path = runtime_dir.join(format!("singbox-{session_id}.log"));
         cleanup_old_logs(runtime_dir, &log_path);
         self.inner.lock().await.last_log_path = Some(log_path.clone());
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.lock().await.last_tun_logs = None;
+        }
 
         let cfg_text = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Falha ao serializar config sing-box: {e}"))?;
@@ -1417,6 +1429,13 @@ impl TunnelManager {
             let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
                 .await
                 .map_err(|e| format!("Erro interno ao iniciar helper TUN: {e}"))??;
+
+            #[cfg(target_os = "linux")]
+            if let ActiveProcess::LinuxTun(session) = &active {
+                let mut state = self.inner.lock().await;
+                state.last_log_path = None;
+                state.last_tun_logs = Some(session.logs.clone());
+            }
 
             self.wait_and_verify_active(
                 active,

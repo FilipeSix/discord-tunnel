@@ -8,6 +8,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs::{self, File, OpenOptions},
     io::{BufRead, BufReader, Read, Write},
     os::{
@@ -18,7 +19,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::{Duration, Instant},
 };
@@ -71,6 +72,24 @@ pub struct Session {
     cancelled: Arc<AtomicBool>,
     writer: Option<std::thread::JoinHandle<()>>,
     stopped: bool,
+    pub logs: Logs,
+}
+
+#[derive(Clone, Default)]
+pub struct Logs(Arc<Mutex<VecDeque<String>>>);
+impl Logs {
+    pub fn snapshot(&self, max: usize) -> Vec<String> {
+        self.0
+            .lock()
+            .map(|lines| {
+                lines
+                    .iter()
+                    .skip(lines.len().saturating_sub(max))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 impl Session {
     pub fn exited(&mut self) -> bool {
@@ -123,10 +142,36 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
     let mut child = Command::new("/usr/bin/pkexec")
         .args([HELPER, "--tun-helper"])
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Não foi possível abrir a autenticação Polkit.")?;
+    let output = child
+        .stdout
+        .take()
+        .ok_or("Canal de diagnóstico indisponível.")?;
+    let logs = Logs::default();
+    let captured = logs.clone();
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(output);
+        loop {
+            let mut line = String::new();
+            match Read::take(&mut reader, 16385).read_line(&mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if line.len() > 16384 => break,
+                Ok(_) => {
+                    if let Ok(message) = serde_json::from_str::<String>(&line) {
+                        if let Ok(mut buffer) = captured.0.lock() {
+                            buffer.push_back(message);
+                            while buffer.len() > 200 {
+                                buffer.pop_front();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    });
     data.push(b'\n');
     let mut pipe = child.stdin.take().ok_or("Canal TUN indisponível.")?;
     let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
@@ -166,6 +211,7 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
         cancelled,
         writer: Some(writer),
         stopped: false,
+        logs,
     })
 }
 
@@ -299,6 +345,61 @@ fn reserved_rule(rule: &serde_json::Value) -> bool {
         .as_u64()
         .is_some_and(|p| (30235..=30245).contains(&p))
 }
+
+fn redact_line(line: String, in_pem: &mut bool, secrets: &[String]) -> String {
+    let lower = line.to_ascii_lowercase();
+    let begin = lower.contains("-----begin ");
+    let end = lower.contains("-----end ");
+    let hide = *in_pem || begin || end || secrets.iter().any(|s| !s.is_empty() && line.contains(s));
+    if begin {
+        *in_pem = true;
+    }
+    if end {
+        *in_pem = false;
+    }
+    if hide {
+        "[Conteúdo sensível omitido]".into()
+    } else {
+        crate::diagnostics::sanitize_logs(vec![line])
+            .pop()
+            .unwrap_or_default()
+    }
+}
+
+fn forward_logs(output: impl Read, mut file: File, secrets: Vec<String>) {
+    let mut reader = BufReader::new(output);
+    let mut pem = false;
+    let mut oversized = false;
+    let mut total = 0;
+    loop {
+        let mut bytes = Vec::new();
+        let Ok(n) = Read::take(&mut reader, 8193).read_until(b'\n', &mut bytes) else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        let complete = bytes.ends_with(b"\n");
+        let line = redact_line(
+            String::from_utf8_lossy(&bytes).trim_end().to_string(),
+            &mut pem,
+            &secrets,
+        );
+        if n > 8192 || oversized || total >= 1024 * 1024 {
+            oversized = !complete;
+            continue;
+        }
+        oversized = !complete;
+        if !complete {
+            continue;
+        }
+        total += line.len();
+        let _ = writeln!(file, "{line}");
+        if let Ok(json) = serde_json::to_string(&line) {
+            let _ = writeln!(std::io::stdout().lock(), "{json}");
+        }
+    }
+}
 impl Drop for RoutingGuard {
     fn drop(&mut self) {
         if !self.armed {
@@ -425,6 +526,9 @@ pub fn run() -> Result<(), String> {
         }),
     };
     config["log"]["level"] = serde_json::json!("warn");
+    // Split tunneling is scoped to the invoking desktop user, including its
+    // Flatpak/Snap processes; another logged-in user's Discord is unaffected.
+    config["inbounds"][0]["include_uid"] = serde_json::json!([uid]);
     crate::private_fs::write_private(
         &rt.config,
         serde_json::to_vec(&config).map_err(|_| "Configuração inválida.")?,
@@ -448,8 +552,18 @@ pub fn run() -> Result<(), String> {
         return Ok(());
     }
     let log = crate::private_fs::private_file(&rt.log).map_err(|_| "Falha no log privado.")?;
+    let mut secrets = vec![env.token.clone(), env.request.probe.password.clone()];
+    match &env.request.endpoint {
+        TunEndpointPayload::WireGuard { wg } => {
+            secrets.push(wg.private_key.clone());
+            secrets.extend(wg.preshared_key.iter().cloned());
+        }
+        TunEndpointPayload::OpenVpn { ovpn } => {
+            secrets.extend(ovpn.client_key_pem.lines().map(str::to_owned))
+        }
+    }
     routing.armed = true;
-    let child = Command::new(&sidecar)
+    let mut child = Command::new(&sidecar)
         .args(["run", "-c"])
         .arg(&rt.config)
         .current_dir("/run/discord-tunnel")
@@ -458,9 +572,14 @@ pub fn run() -> Result<(), String> {
         .creation_flags(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::from(log))
+        .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "Falha ao iniciar TUN.")?;
+    let output = child
+        .stderr
+        .take()
+        .ok_or("Canal de diagnóstico indisponível.")?;
+    let logger = std::thread::spawn(move || forward_logs(output, log, secrets));
     let mut engine = Engine(child);
     while !STOP.load(Ordering::Relaxed) {
         let mut poll = libc::pollfd {
@@ -479,12 +598,37 @@ pub fn run() -> Result<(), String> {
         }
     }
     drop(engine); // graceful SIGTERM before removing the private config/log.
+    let _ = logger.join();
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn elevated_logs_redact_bare_secrets_and_multiline_pem() {
+        let mut pem = false;
+        let secrets = vec![
+            "wireguard-secret-value".to_string(),
+            "random-auth-token".to_string(),
+        ];
+        for line in [
+            "wireguard-secret-value",
+            "random-auth-token",
+            "-----BEGIN PRIVATE KEY-----",
+            "pem-body",
+            "-----END PRIVATE KEY-----",
+        ] {
+            assert_eq!(
+                redact_line(line.into(), &mut pem, &secrets),
+                "[Conteúdo sensível omitido]"
+            );
+        }
+        assert_eq!(
+            redact_line("TUN started".into(), &mut pem, &secrets),
+            "TUN started"
+        );
+    }
     #[test]
     fn helper_rejects_user_writable_files() {
         let dir = tempfile::tempdir().unwrap();
