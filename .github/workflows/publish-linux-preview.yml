@@ -109,7 +109,7 @@ jobs:
             gh release create "$TAG" --target "$SOURCE_SHA" --draft --prerelease --latest=false --title 'Discord Tunnel 0.5.0 — Linux Preview' --notes-file release-notes.md
           fi
           gh release upload "$TAG" release-files/* --clobber
-          gh api "repos/$GH_REPO/releases/tags/$TAG" > uploaded-release.json
+          gh api "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "v0.5.0-linux-preview.1")' > uploaded-release.json
           jq -e '.assets | length == 7' uploaded-release.json
           gh release edit "$TAG" --draft=false --prerelease --latest=false --notes-file release-notes.md
           gh release view "$TAG" --json url,isDraft,isPrerelease,assets --jq '{url,isDraft,isPrerelease,assets:[.assets[].name]}'
