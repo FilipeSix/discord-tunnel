@@ -44,8 +44,11 @@ for (const [name, engine, platform] of [['chromium', chromium, 'windows'], ['web
   await page.getByRole('dialog', { name: 'Servidores gratuitos' }).waitFor();
   await page.screenshot({ path: 'ui-screenshots/' + name + '-servers.png', animations: 'disabled' });
   await page.getByRole('button', { name: 'Fechar', exact: true }).click();
+  await page.getByText('Preferências', { exact: true }).click();
   await page.getByRole('button', { name: 'Perfis WireGuard: importar .conf' }).click();
   await page.getByRole('dialog', { name: 'Importar WireGuard' }).waitFor();
+  const backdrop = await page.getByRole('dialog', { name: 'Importar WireGuard' }).boundingBox();
+  assert(backdrop && Math.abs(backdrop.y) < 1 && Math.abs(backdrop.height - 820) < 1, 'Dialogs must cover the viewport even after scrolling preferences');
   await page.screenshot({ path: 'ui-screenshots/' + name + '-profiles.png', animations: 'disabled' });
   await page.keyboard.press('Escape');
   await page.getByRole('dialog', { name: 'Importar WireGuard' }).waitFor({ state: 'hidden' });

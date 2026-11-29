@@ -221,7 +221,7 @@
   @keyframes spin { to { transform: rotate(360deg); } }
   @keyframes orbit-turn { from { transform: rotate(-35deg); } to { transform: rotate(325deg); } }
   @keyframes connection-settle { from { transform: rotate(-75deg); opacity: .2; } to { transform: rotate(-35deg); opacity: .85; } }
-  @keyframes surface-enter { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
+  @keyframes surface-enter { from { opacity: 0; } to { opacity: 1; } }
   @keyframes backdrop-enter { from { opacity: 0; } to { opacity: 1; } }
   @keyframes dialog-enter { from { opacity: .4; transform: translateY(12px) scale(.985); } to { opacity: 1; transform: translateY(0) scale(1); } }
   @media (width < 440px) {
