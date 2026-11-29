@@ -75,7 +75,7 @@ jobs:
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib live_vpngate_fetch_succeeds_with_native_tls -- --ignored
       - name: TUN cleanup and probe authentication in an isolated network
         run: |
-          testbin=$(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json | python3 -c 'import json,sys; [print(a["executable"]) for l in sys.stdin if (a:=json.loads(l)).get("reason")=="compiler-artifact" and a.get("executable") and a["profile"]["test"]')
+          testbin=$(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json | python3 scripts/cargo-test-binary.py)
           test -n "$testbin"
           sudo modprobe tun
           sudo install -d -m755 /dev/net
