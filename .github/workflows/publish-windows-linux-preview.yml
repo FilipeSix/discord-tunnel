@@ -1,0 +1,261 @@
+name: Publish verified Windows and Linux previews
+
+on:
+  push:
+    branches: [release/windows-linux-preview]
+    paths: [.github/workflows/publish-windows-linux-preview.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-windows-linux-preview-0.5.0
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.repository == 'FilipeSix/discord-tunnel' && github.ref == 'refs/heads/release/windows-linux-preview'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: FilipeSix/discord-tunnel
+      SOURCE_RUN: '46288850805'
+      SOURCE_SHA: 266a0e064491e67f20395a6d011ed94c2c6e394e
+      TARGET_SHA: de3958b3bacc3b29d00a33e47b2f2693c768089a
+    steps:
+      # Do not check out or execute application/artifact code in this privileged job.
+      - name: Verify approved source and immutable artifact identities
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" > source-run.json
+          jq -e --arg sha "$SOURCE_SHA" --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_sha == $sha and .head_repository.full_name == $repo' source-run.json
+          gh api "repos/$GH_REPO/git/commits/$TARGET_SHA" > target.json
+          gh api "repos/$GH_REPO/git/commits/$SOURCE_SHA" > source.json
+          test "$(jq -r .tree.sha target.json)" = "$(jq -r .tree.sha source.json)"
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN/jobs?per_page=100" > jobs.json
+          jq -e '(.jobs | length == 4) and all(.jobs[]; .status == "completed" and .conclusion == "success")' jobs.json
+          for entry in \
+            '15321680551 windows-installers-preview sha256:e2b7f0cfced549ce44fe7c49e89f47dbb0c3944319842b19446ae42a7b2738d2' \
+            '15321468007 linux-arm64-preview sha256:9dd29e750c8948eee05231e6dcc3cf4419b8c649a2a6b7876fe0341f0d8993f9' \
+            '15321446891 linux-x64-preview sha256:89b0db43faa857a3ca579f3d5426fc541246fc4cfc5dd9142c721812dbc3297f' \
+            '15321313836 arch-native-preview sha256:da5cf13741fd00343bf01283ed3fe5dd95d378826ae3e3795cad09b2982b0e5c'; do
+            read -r artifact name digest <<< "$entry"
+            gh api "repos/$GH_REPO/actions/artifacts/$artifact" > artifact.json
+            jq -e --arg sha "$SOURCE_SHA" --arg name "$name" --arg digest "$digest" --argjson run "$SOURCE_RUN" '.expired == false and .name == $name and .workflow_run.id == $run and .workflow_run.head_sha == $sha and .digest == $digest' artifact.json
+          done
+      - name: Download the four verified build artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: FilipeSix/discord-tunnel
+          run-id: 46288850805
+          github-token: ${{ github.token }}
+          artifact-ids: '15321680551,15321468007,15321446891,15321313836'
+          merge-multiple: false
+          path: incoming
+      - name: Verify every payload and prepare separate platform downloads
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib
+          import pathlib
+          import re
+          import shutil
+          
+          def digest(path):
+              value = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                      value.update(chunk)
+              return value.hexdigest()
+          
+          incoming = pathlib.Path('incoming')
+          out = pathlib.Path('release-files')
+          for platform in ('windows', 'linux'):
+              (out / platform).mkdir(parents=True, exist_ok=True)
+          
+          expected = {'windows-installers-preview': 2, 'linux-x64-preview': 4,
+                      'linux-arm64-preview': 4, 'arch-native-preview': 2}
+          assert {p.name for p in incoming.iterdir()} == set(expected)
+          renamed = []
+          for artifact_name, count in expected.items():
+              folder = incoming / artifact_name
+              assert folder.is_dir() and not folder.is_symlink()
+              children = list(folder.iterdir())
+              assert all(p.is_file() and not p.is_symlink() for p in children)
+              manifests = [p for p in children if p.name.startswith('SHA256SUMS') and p.suffix == '.txt']
+              assert len(manifests) == 1
+              checked = set()
+              kinds = set()
+              for line in manifests[0].read_text(encoding='utf-8-sig').splitlines():
+                  match = re.fullmatch(r'([0-9a-fA-F]{64}) [ *](.+)', line)
+                  assert match, 'Malformed checksum record'
+                  checksum, name = match.groups()
+                  assert '/' not in name and '\\' not in name and name not in checked
+                  source = folder / name
+                  assert source.is_file() and not source.is_symlink()
+                  assert digest(source) == checksum.lower(), name
+                  checked.add(name)
+                  if artifact_name == 'windows-installers-preview':
+                      platform = 'windows'
+                      if name.endswith('-setup.exe'):
+                          kind, dest = 'exe', 'discord-tunnel-0.5.0-windows-x86_64-setup.exe'
+                      elif name.endswith('.msi'):
+                          kind, dest = 'msi', 'discord-tunnel-0.5.0-windows-x86_64.msi'
+                      else:
+                          raise AssertionError('Unexpected Windows payload')
+                  elif artifact_name == 'arch-native-preview':
+                      platform = 'linux'
+                      assert name in {'discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst',
+                                      'discord-tunnel-bin-0.5.0-2-aarch64.pkg.tar.zst'}
+                      kind, dest = name, name
+                  else:
+                      platform = 'linux'
+                      arch = 'x86_64' if artifact_name == 'linux-x64-preview' else 'aarch64'
+                      debarch = 'amd64' if arch == 'x86_64' else 'arm64'
+                      if name.endswith('.AppImage'):
+                          kind, dest = 'appimage', f'discord-tunnel-0.5.0-linux-{arch}.AppImage'
+                      elif name.endswith('.deb'):
+                          kind, dest = 'deb', f'discord-tunnel_0.5.0_{debarch}.deb'
+                      elif name.endswith('.rpm'):
+                          kind, dest = 'rpm', f'discord-tunnel-0.5.0-1.{arch}.rpm'
+                      elif name.endswith('.tar.gz'):
+                          kind, dest = 'tar', f'discord-tunnel-0.5.0-linux-{arch}.tar.gz'
+                      else:
+                          raise AssertionError('Unexpected Linux payload')
+                  assert kind not in kinds
+                  kinds.add(kind)
+                  target = out / platform / dest
+                  assert not target.exists()
+                  shutil.copyfile(source, target)
+                  assert digest(target) == checksum.lower()
+                  renamed.append((artifact_name, name, dest, checksum.lower()))
+              assert len(checked) == count
+              assert checked == {p.name for p in children if p not in manifests}
+          
+          for platform, count in [('windows', 2), ('linux', 10)]:
+              folder = out / platform
+              files = sorted(folder.iterdir())
+              assert len(files) == count
+              (folder / 'SHA256SUMS.txt').write_text(
+                  ''.join(f'{digest(p)}  {p.name}\n' for p in files), encoding='utf-8')
+          pathlib.Path('publication-files.json').write_text(
+              __import__('json').dumps(renamed, indent=2), encoding='utf-8')
+          print('Verified 12 unchanged installers/packages; prepared separate Windows and Linux manifests.')
+          PY
+          (cd release-files/windows && sha256sum --check SHA256SUMS.txt)
+          (cd release-files/linux && sha256sum --check SHA256SUMS.txt)
+      - name: Write platform release notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > notes-windows.md <<'NOTES'
+          ## Windows x64 — prévia 0.5.0
+          
+          Baixe o instalador **.exe** para instalação normal. O **.msi** é uma alternativa de instalação; não é necessário baixar os dois. Confira os hashes em **SHA256SUMS.txt**.
+          
+          ### Melhorias
+          - Seleção automática com três amostras por servidor e comparação de até três rotas pelo túnel até o Discord.
+          - Comparação dos perfis WireGuard e aviso de lentidão persistente sem interromper a chamada.
+          - Seletor manual do Discord e perfis WireGuard somente na sessão.
+          
+          Os instaladores são os mesmos bytes da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46288850805), com nomes simplificados. 24 testes da interface, 69 testes Rust Windows e o build dos instaladores aprovados. Não houve recompilação nesta publicação.
+          
+          Fonte integrada à main: de3958b3bacc3b29d00a33e47b2f2693c768089a, com a mesma árvore de código do commit testado 266a0e064491e67f20395a6d011ed94c2c6e394e. A attestation desta publicação registra a preparação dos arquivos verificados.
+          
+          Esta é uma prévia. O ganho de ping, voz e Go Live prolongados continuam sujeitos à validação em uso real. A comparação de rotas pode aumentar o tempo da primeira conexão.
+          
+          [Downloads Linux separados](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.2)
+          NOTES
+          cat > notes-linux.md <<'NOTES'
+          ## Linux x86_64 e ARM64 — prévia 0.5.0
+          
+          ### Qual arquivo baixar
+          - **Ubuntu, Debian, Mint e Pop!_OS:** .deb **amd64** para PCs x64 ou **arm64** para ARM.
+          - **Fedora, Nobara e openSUSE:** .rpm **x86_64** ou **aarch64**.
+          - **Arch, Manjaro, EndeavourOS e CachyOS:** .pkg.tar.zst da arquitetura correspondente.
+          - **AppImage:** opção para abrir sem instalação nativa, no modo **Proxy leve**.
+          - **.tar.gz:** bundle com **install.sh**; confira os checksums antes de instalar.
+          - **SHA256SUMS.txt:** hashes dos dez pacotes publicados.
+          
+          Para TUN, use um pacote nativo ou o instalador do tar.gz com o helper protegido, Polkit e /dev/net/tun. Não execute a GUI com sudo. Requer glibc >= 2.35 e GTK/WebKit compatíveis. Veja [instalação Linux e limites](https://github.com/FilipeSix/discord-tunnel/blob/de3958b3bacc3b29d00a33e47b2f2693c768089a/docs/linux.md).
+          
+          ### Melhorias
+          - Três amostras por candidato, seleção por latência/variação/falhas e comparação das melhores rotas pelo túnel.
+          - Comparação de perfis WireGuard, aviso de lentidão persistente, seletor manual do Discord e perfis somente na sessão.
+          - AppImage, Debian, RPM e tar.gz em x64/ARM64; pacman em x86_64/aarch64.
+          
+          Os arquivos são os mesmos bytes da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46288850805), com nomes simplificados e SHA256SUMS consolidado. Testes Linux x64/ARM64, TLS real, TUN isolado, instalação/abertura dos pacotes e verificações pacman aprovados. Arch ARM64 teve metadados e payload verificados; isso não certifica um desktop Arch ARM real.
+          
+          Fonte integrada à main: de3958b3bacc3b29d00a33e47b2f2693c768089a, com a mesma árvore do commit testado 266a0e064491e67f20395a6d011ed94c2c6e394e. Não houve recompilação; a attestation registra esta preparação/publicação.
+          
+          Esta é uma prévia. Voz/Go Live, Wayland e compatibilidade de desktops reais continuam pendentes. Os testes HTTPS não medem ping da voz, perda UDP ou upload.
+          
+          [Instaladores Windows separados](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-windows-preview.1)
+          NOTES
+      - name: Attest verified packaging provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: |
+            release-files/windows/*
+            release-files/linux/*
+      - name: Publish separate Windows and Linux preview releases
+        shell: bash
+        run: |
+          set -euo pipefail
+          verify_assets() {
+            python3 - "$1" "$2" <<'PY'
+          import hashlib, json, pathlib, sys
+          folder = pathlib.Path(sys.argv[1])
+          release = json.loads(pathlib.Path(sys.argv[2]).read_text())
+          expected = {}
+          for path in folder.iterdir():
+              value = hashlib.sha256()
+              with path.open('rb') as stream:
+                  for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                      value.update(chunk)
+              expected[path.name] = 'sha256:' + value.hexdigest()
+          actual = {asset['name']: asset.get('digest') for asset in release['assets']}
+          assert actual == expected, 'Published asset names/digests differ from the verified files'
+          print(release['html_url'], 'asset names and SHA-256 verified')
+          PY
+          }
+          for platform in windows linux; do
+            if test "$platform" = windows; then
+              tag=v0.5.0-windows-preview.1
+              title='Discord Tunnel 0.5.0 — Windows Preview'
+            else
+              tag=v0.5.0-linux-preview.2
+              title='Discord Tunnel 0.5.0 — Linux Preview 2'
+            fi
+            if gh api "repos/$GH_REPO/git/ref/tags/$tag" > tag.json 2>/dev/null; then
+              jq -e --arg sha "$TARGET_SHA" '.object.type == "commit" and .object.sha == $sha' tag.json
+            fi
+            gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\")" > existing.json
+            if test -s existing.json && jq -e '.draft == false' existing.json > /dev/null; then
+              # Never replace assets of an already-public release.
+              verify_assets "release-files/$platform" existing.json
+              jq -e '.prerelease == true' existing.json
+              continue
+            fi
+            if ! test -s existing.json; then
+              gh release create "$tag" --target "$TARGET_SHA" --draft --prerelease --latest=false --title "$title" --notes-file "notes-$platform.md"
+            fi
+            gh release upload "$tag" "release-files/$platform/"* --clobber
+            gh api "repos/$GH_REPO/releases?per_page=100" --jq ".[] | select(.tag_name == \"$tag\")" > uploaded.json
+            verify_assets "release-files/$platform" uploaded.json
+            gh release edit "$tag" --draft=false --prerelease --latest=false --notes-file "notes-$platform.md"
+            gh api "repos/$GH_REPO/releases/tags/$tag" > public.json
+            jq -e '.draft == false and .prerelease == true' public.json
+            verify_assets "release-files/$platform" public.json
+            gh api "repos/$GH_REPO/git/ref/tags/$tag" > tag.json
+            jq -e --arg sha "$TARGET_SHA" '.object.type == "commit" and .object.sha == $sha' tag.json
+          done
