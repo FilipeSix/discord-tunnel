@@ -1,6 +1,8 @@
 use crate::{singbox_config::ProbeConfig, vpngate::OpenVpnConfig, wireguard::WireGuardConfig};
 use serde::{Deserialize, Serialize};
 
+pub const LINUX_HELPER_PROTOCOL: &str = "discord-tunnel-helper/2";
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TunEndpointPayload {

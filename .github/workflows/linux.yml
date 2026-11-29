@@ -106,8 +106,17 @@ jobs:
           # Hosted runners deliberately make tool directories writable by the
           # runner. Use normal root-owned desktop permissions for this test;
           # the installer must keep rejecting user-writable root destinations.
-          sudo chown root:root /usr/local /usr/local/bin /usr/local/share
-          sudo chmod go-w /usr/local /usr/local/bin /usr/local/share
+          for destination in /usr/local/bin /usr/local/share/icons/hicolor/256x256/apps /usr/local/share/applications /usr/lib/discord-tunnel /usr/share/polkit-1/actions; do
+            while test "$destination" != /; do
+              if test -e "$destination"; then
+                test ! -L "$destination"
+                stat -c '%n uid=%u mode=%a' "$destination"
+                sudo chown root:root "$destination"
+                sudo chmod go-w "$destination"
+              fi
+              destination=$(dirname "$destination")
+            done
+          done
           sudo bash "$installer"
           test -x /usr/local/bin/discord-tunnel
           cmp /usr/local/bin/discord-tunnel-sing-box /usr/lib/discord-tunnel/sing-box

@@ -36,6 +36,8 @@ Em Preferências, “Escolher executável” abre o seletor nativo do sistema. A
 - O TUN recebe uma regra de caminho exato, inclusive DNS e bloqueio IPv6 quando necessário. O helper elevado nunca executa o binário escolhido; ele só recebe esse caminho como dado de roteamento.
 - A mudança fica bloqueada enquanto o túnel está conectado/conectando.
 
+Antes de enviar credenciais ao helper Linux, a GUI confere seu protocolo por uma consulta sem privilégios. Helpers antigos são recusados com orientação para atualizar o pacote nativo; eles não podem ignorar silenciosamente os campos de perfil temporário/caminho manual. O empacotamento verifica a mesma versão de protocolo.
+
 ## WireGuard somente nesta sessão
 
 O modal Perfis tem uma escolha explícita “Usar somente nesta sessão”, válida para importação de arquivo ou texto. A opção padrão continua sendo armazenamento protegido por DPAPI/Secret Service.

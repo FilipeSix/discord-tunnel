@@ -130,6 +130,24 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
         return Err(reason);
     }
     validate_tun_request(&request)?;
+    // Older installed helpers ignore new JSON fields. Check their protocol
+    // without sending any credentials, before elevation or request serialization.
+    let version = Command::new(HELPER)
+        .arg("--helper-protocol-version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| {
+            "Atualize o pacote nativo: não foi possível conferir a versão do helper TUN."
+        })?;
+    if !version.status.success()
+        || String::from_utf8_lossy(&version.stdout).trim()
+            != crate::tun_protocol::LINUX_HELPER_PROTOCOL
+    {
+        return Err("Atualize o pacote nativo do Discord Tunnel: o helper TUN instalado pertence a uma versão anterior.".into());
+    }
     let mut data = serde_json::to_vec(&Envelope {
         gui_pid: std::process::id(),
         token: crate::tunnel::random_hex_token(16)?,

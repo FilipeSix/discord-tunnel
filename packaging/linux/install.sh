@@ -18,9 +18,15 @@ trusted_dir() {
   local current=$1
   while [[ $current != / ]]; do
     if [[ -e $current || -L $current ]]; then
-      [[ -d $current && ! -L $current && $(stat -c %u "$current") == 0 ]] || return 1
+      if [[ ! -d $current || -L $current || $(stat -c %u "$current") != 0 ]]; then
+        echo "Diretório não confiável: $current (proprietário/tipo)" >&2
+        return 1
+      fi
       local mode; mode=$(stat -c %a "$current")
-      (( (8#$mode & 0022) == 0 )) || return 1
+      if (( (8#$mode & 0022) != 0 )); then
+        echo "Diretório não confiável: $current (modo $mode)" >&2
+        return 1
+      fi
     fi
     current=$(dirname -- "$current")
   done
