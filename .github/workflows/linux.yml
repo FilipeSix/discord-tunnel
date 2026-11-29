@@ -71,6 +71,8 @@ jobs:
           '
       - name: Stage the fixed Polkit helper
         run: bash scripts/stage-linux-helper.sh
+      - name: Test release readiness rules without changing acceptance records
+        run: python3 scripts/test-release-readiness.py
       - name: Verify live VPNGate TLS compatibility
         run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib live_vpngate_fetch_succeeds_with_native_tls -- --ignored
       - name: TUN cleanup and probe authentication in an isolated network
@@ -88,10 +90,24 @@ jobs:
         run: |
           pnpm tauri build --bundles appimage,deb -- --locked
           bash scripts/package-linux-rpm.sh
+          bash scripts/package-linux-tar.sh
       - name: Verify ABI and vendored TLS
         run: |
           ! readelf -d src-tauri/target/release/discord-tunnel | grep -E 'NEEDED.*lib(ssl|crypto)\.so'
           python3 scripts/check-linux-abi.py src-tauri/target/release/discord-tunnel src-tauri/target/release/discord-tunnel-helper
+      - name: Install and smoke test the native tar bundle
+        run: |
+          bundle=$(find "$PWD/src-tauri/target/release/bundle/tar" -maxdepth 1 -name '*.tar.gz' -print -quit)
+          install_root=$(mktemp -d)
+          tar -xzf "$bundle" -C "$install_root"
+          installer=$(find "$install_root" -mindepth 2 -maxdepth 2 -name install.sh -print -quit)
+          test -n "$installer"
+          bash "$installer" --check
+          sudo bash "$installer"
+          test -x /usr/local/bin/discord-tunnel
+          cmp /usr/local/bin/discord-tunnel-sing-box /usr/lib/discord-tunnel/sing-box
+          test "$(stat -c '%u:%a' /usr/lib/discord-tunnel/tun-helper)" = '0:755'
+          dbus-run-session -- xvfb-run -a timeout 40s /usr/local/bin/discord-tunnel --software-render --smoke-test
       - name: Inspect installed package layout
         run: bash scripts/check-linux-packages.sh
       - name: Smoke test desktop startup
@@ -113,8 +129,9 @@ jobs:
           cp src-tauri/target/release/bundle/appimage/*.AppImage linux-artifacts/
           cp src-tauri/target/release/bundle/deb/*.deb linux-artifacts/
           cp src-tauri/target/release/bundle/rpm/*.rpm linux-artifacts/
+          cp src-tauri/target/release/bundle/tar/*.tar.gz linux-artifacts/
           cd linux-artifacts
-          sha256sum -- *.AppImage *.deb *.rpm > SHA256SUMS-${{ matrix.arch }}.txt
+          sha256sum -- *.AppImage *.deb *.rpm *.tar.gz > SHA256SUMS-${{ matrix.arch }}.txt
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: linux-${{ matrix.arch }}-preview
@@ -129,6 +146,46 @@ jobs:
             ~/.cargo/git
             src-tauri/target
           key: linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs', 'src-tauri/build.rs') }}
+
+  package-arch:
+    needs: build-linux
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: linux-*-preview
+          merge-multiple: true
+          path: arch-input
+      - name: Build both pacman packages and install the x64 payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p arch-output
+          version=$(node -p 'JSON.parse(require("fs").readFileSync("package.json", "utf8")).version')
+          sudo modprobe tun
+          sudo install -d -m755 /dev/net
+          test -c /dev/net/tun || sudo mknod -m600 /dev/net/tun c 10 200
+          docker create --name discord-tunnel-packages --cap-add NET_ADMIN --device /dev/net/tun \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -e DISCORD_TUNNEL_ARCH_TEST=1 -e DISCORD_TUNNEL_VERSION="$version" \
+            -v "$PWD:/source:ro" -v "$PWD/arch-input:/input:ro" -v "$PWD/arch-output:/output" \
+            archlinux@sha256:a1d4b509c51fc68dcc7ee1f88342fe26b1f65e6775c3aff26f196141e6c76a6f \
+            /usr/bin/sleep infinity
+          docker start discord-tunnel-packages
+          docker exec discord-tunnel-packages /usr/bin/bash /source/scripts/package-arch-from-debs.sh
+          docker network disconnect bridge discord-tunnel-packages
+          docker exec discord-tunnel-packages /usr/bin/python /source/scripts/test-arch-tun.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arch-native-preview
+          path: arch-output/*
+          if-no-files-found: error
 
   test-windows:
     if: github.event_name == 'pull_request'

@@ -14,6 +14,10 @@ pub struct TunHelperRequest {
     pub endpoint: TunEndpointPayload,
     pub resolved_peer_ip: String,
     pub probe: ProbeConfig,
+    #[serde(default)]
+    pub custom_discord_path: Option<String>,
+    #[serde(default)]
+    pub session_only: bool,
 }
 
 /// Privileged processes must validate again; an IPC sender is not a trust boundary.
@@ -30,6 +34,16 @@ pub fn validate_tun_request(req: &TunHelperRequest) -> Result<(), String> {
         || req.probe.password.len() > 256
     {
         return Err(invalid());
+    }
+    if let Some(custom) = req.custom_discord_path.as_deref() {
+        let p = std::path::Path::new(custom);
+        if custom.is_empty()
+            || custom.len() > 512
+            || custom.chars().any(|c| c.is_control())
+            || !p.is_absolute()
+        {
+            return Err(invalid());
+        }
     }
     match &req.endpoint {
         TunEndpointPayload::OpenVpn { ovpn } => {
@@ -79,6 +93,8 @@ mod tests {
                 username: "probe".into(),
                 password: "0123456789abcdef0123456789abcdef".into(),
             },
+            custom_discord_path: None,
+            session_only: false,
             endpoint: TunEndpointPayload::WireGuard {
                 wg: WireGuardConfig {
                     private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),

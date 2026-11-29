@@ -26,20 +26,46 @@ pub struct ServerHistory {
     pub servers: HashMap<String, ServerRecord>,
 }
 
+const MAX_HISTORY_ENTRIES: usize = 256;
+const MAX_HISTORY_BYTES: u64 = 512 * 1024;
+
 impl ServerHistory {
     pub fn load(path: &Path) -> Self {
-        std::fs::read_to_string(path)
+        let Ok(meta) = std::fs::metadata(path) else {
+            return Self::default();
+        };
+        if meta.len() > MAX_HISTORY_BYTES {
+            return Self::default();
+        }
+        let mut history: Self = std::fs::read_to_string(path)
             .ok()
             .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        history.trim_to_cap();
+        history
+    }
+
+    fn trim_to_cap(&mut self) {
+        while self.servers.len() > MAX_HISTORY_ENTRIES {
+            if let Some(oldest) = self
+                .servers
+                .iter()
+                .min_by_key(|(_, v)| v.updated_at)
+                .map(|(k, _)| k.clone())
+            {
+                self.servers.remove(&oldest);
+            } else {
+                break;
+            }
+        }
     }
 
     pub fn save(&self, path: &Path) -> std::io::Result<()> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::private_fs::create_private_dir(parent)?;
         }
         let tmp = path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec(self)?)?;
+        crate::private_fs::write_private(&tmp, serde_json::to_vec(self)?)?;
         std::fs::rename(tmp, path)
     }
 
@@ -54,16 +80,7 @@ impl ServerHistory {
             entry.failures = entry.failures.saturating_add(1);
             entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
         }
-        if self.servers.len() > 256 {
-            if let Some(oldest) = self
-                .servers
-                .iter()
-                .min_by_key(|(_, v)| v.updated_at)
-                .map(|(k, _)| k.clone())
-            {
-                self.servers.remove(&oldest);
-            }
-        }
+        self.trim_to_cap();
     }
 
     pub fn cooling_down(&self, host: &str, now: u64) -> bool {
@@ -104,7 +121,7 @@ impl ServerHistory {
             (
                 self.cooling_down(&s.hostname, now),
                 preferred_mismatch,
-                (latency + penalty).saturating_sub(bonus),
+                latency.saturating_add(penalty).saturating_sub(bonus),
             )
         });
         ranked

@@ -310,10 +310,22 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
     found
 }
 
+pub fn manual_installation(path: &Path) -> Result<DiscordInstallation, String> {
+    let path = crate::manual_discord::validate(path)?;
+    Ok(DiscordInstallation {
+        channel: "Discord manual".into(),
+        exe_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        running: !exact_pids(&path).is_empty(),
+        exe_path: path,
+        kind: InstallationKind::Native,
+    })
+}
+
 pub fn restart_discord(exe: &Path, socks_port: Option<u16>) -> Result<(), String> {
     let installation = detect_installations()
         .into_iter()
         .find(|i| i.exe_path == exe)
+        .or_else(|| manual_installation(exe).ok())
         .ok_or("A instalação do Discord não está mais disponível.")?;
     if installation.kind == InstallationKind::Flatpak {
         let app_id = installation.exe_name.as_str();

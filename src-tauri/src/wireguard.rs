@@ -1,3 +1,4 @@
+use base64::Engine;
 use serde::{Deserialize, Serialize};
 use std::net::IpAddr;
 use thiserror::Error;
@@ -30,6 +31,19 @@ pub enum WireGuardParseError {
     InvalidAddress(&'static str, String),
     #[error("Valor numérico inválido no campo {0}: {1}.")]
     InvalidNumber(&'static str, String),
+    #[error("Chave WireGuard inválida no campo {0} (esperado base64 de 32 bytes).")]
+    InvalidKey(&'static str),
+}
+
+fn validate_wg_key(field: &'static str, raw: &str) -> Result<String, WireGuardParseError> {
+    let trimmed = raw.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|_| WireGuardParseError::InvalidKey(field))?;
+    if decoded.len() != 32 {
+        return Err(WireGuardParseError::InvalidKey(field));
+    }
+    Ok(trimmed.to_string())
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -173,7 +187,9 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
 
         match section {
             Section::Interface => match key.as_str() {
-                "privatekey" if !val.is_empty() => private_key = Some(val.to_string()),
+                "privatekey" if !val.is_empty() => {
+                    private_key = Some(validate_wg_key("PrivateKey", val)?)
+                }
                 "address" => {
                     for item in split_csv(val) {
                         addresses.push(normalize_and_validate_cidr("Address", &item)?);
@@ -192,8 +208,12 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
                 _ => {}
             },
             Section::Peer => match key.as_str() {
-                "publickey" if !val.is_empty() => public_key = Some(val.to_string()),
-                "presharedkey" if !val.is_empty() => preshared_key = Some(val.to_string()),
+                "publickey" if !val.is_empty() => {
+                    public_key = Some(validate_wg_key("PublicKey", val)?)
+                }
+                "presharedkey" if !val.is_empty() => {
+                    preshared_key = Some(validate_wg_key("PresharedKey", val)?)
+                }
                 "endpoint" => endpoint = Some(parse_endpoint(val)?),
                 "allowedips" => {
                     for item in split_csv(val) {
@@ -253,16 +273,21 @@ pub fn parse_wireguard_conf(content: &str) -> Result<WireGuardConfig, WireGuardP
 mod tests {
     use super::*;
 
+    const K1: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const K2: &str = "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=";
+    const K3: &str = "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8=";
+    const K4: &str = "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl8=";
+
     #[test]
     fn parses_proton_free_wireguard_config_with_crlf_and_comments() {
-        let raw = "# Proton VPN Free\r\n[Interface]\r\nPrivateKey = AAAA1111=\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = BBBB2222=\r\nPresharedKey = CCCC3333=\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 198.51.100.10:51820\r\nPersistentKeepalive = 25\r\n";
-        let cfg = parse_wireguard_conf(raw).expect("valid config");
-        assert_eq!(cfg.private_key, "AAAA1111=");
+        let raw = format!("# Proton VPN Free\r\n[Interface]\r\nPrivateKey = {K1}\r\nAddress = 10.2.0.2/32, fc00::2/128\r\nDNS = 10.2.0.1\r\nMTU = 1380\r\n\r\n[Peer]\r\n# US-FREE#42\r\nPublicKey = {K2}\r\nPresharedKey = {K3}\r\nAllowedIPs = 0.0.0.0/0, ::/0\r\nEndpoint = 198.51.100.10:51820\r\nPersistentKeepalive = 25\r\n");
+        let cfg = parse_wireguard_conf(&raw).expect("valid config");
+        assert_eq!(cfg.private_key, K1);
         assert_eq!(cfg.addresses, vec!["10.2.0.2/32", "fc00::2/128"]);
         assert_eq!(cfg.dns, vec!["10.2.0.1"]);
         assert_eq!(cfg.mtu, Some(1380));
-        assert_eq!(cfg.public_key, "BBBB2222=");
-        assert_eq!(cfg.preshared_key.as_deref(), Some("CCCC3333="));
+        assert_eq!(cfg.public_key, K2);
+        assert_eq!(cfg.preshared_key.as_deref(), Some(K3));
         assert_eq!(cfg.endpoint_host, "198.51.100.10");
         assert_eq!(cfg.endpoint_port, 51820);
         assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
@@ -271,15 +296,15 @@ mod tests {
 
     #[test]
     fn parses_ipv6_bracketed_endpoint_and_hostname_endpoint_with_defaults() {
-        let v6 = "[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = [2001:db8::1]:51820\n";
-        let cfg6 = parse_wireguard_conf(v6).expect("valid ipv6 endpoint");
+        let v6 = format!("[Interface]\nPrivateKey = {K1}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = [2001:db8::1]:51820\n");
+        let cfg6 = parse_wireguard_conf(&v6).expect("valid ipv6 endpoint");
         assert_eq!(cfg6.endpoint_host, "2001:db8::1");
         assert_eq!(cfg6.endpoint_port, 51820);
         assert_eq!(cfg6.allowed_ips, vec!["0.0.0.0/0", "::/0"]);
         assert_eq!(cfg6.persistent_keepalive, None);
 
-        let host = "[Interface]\nPrivateKey = k=\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = us-free.example.com:51820\n";
-        let cfgh = parse_wireguard_conf(host).expect("valid hostname endpoint");
+        let host = format!("[Interface]\nPrivateKey = {K1}\nAddress = 10.0.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = us-free.example.com:51820\n");
+        let cfgh = parse_wireguard_conf(&host).expect("valid hostname endpoint");
         assert_eq!(cfgh.endpoint_host, "us-free.example.com");
         assert_eq!(cfgh.endpoint_port, 51820);
     }
@@ -291,31 +316,38 @@ mod tests {
             Err(WireGuardParseError::EmptyConfig)
         );
 
-        let missing_pk = "[Interface]\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
-        let err = parse_wireguard_conf(missing_pk).unwrap_err();
+        let missing_pk =
+            format!("[Interface]\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4:51820\n");
+        let err = parse_wireguard_conf(&missing_pk).unwrap_err();
         assert_eq!(err, WireGuardParseError::MissingField("PrivateKey"));
         assert!(err.to_string().contains("PrivateKey"));
 
-        let bad_ep = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4\n";
+        let bad_ep = format!("[Interface]\nPrivateKey = {K1}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4\n");
         assert!(matches!(
-            parse_wireguard_conf(bad_ep),
+            parse_wireguard_conf(&bad_ep),
             Err(WireGuardParseError::InvalidEndpoint(_))
         ));
 
-        let bad_port = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:abc\n";
+        let bad_port = format!("[Interface]\nPrivateKey = {K1}\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4:abc\n");
         assert!(matches!(
-            parse_wireguard_conf(bad_port),
+            parse_wireguard_conf(&bad_port),
             Err(WireGuardParseError::InvalidPort(_))
         ));
+
+        let bad_key = format!("[Interface]\nPrivateKey = not-valid-base64\nAddress = 10.2.0.2/32\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4:51820\n");
+        assert_eq!(
+            parse_wireguard_conf(&bad_key),
+            Err(WireGuardParseError::InvalidKey("PrivateKey"))
+        );
     }
 
     #[test]
     fn handles_multiple_peers_inline_comments_bare_address_and_keepalive_off() {
-        let raw = "[Interface] # my interface\nPrivateKey = k1=\nAddress = 10.2.0.2 # bare ipv4\nMTU = 1380 # proton\n[Peer] # primary\nPublicKey = p1=\nPresharedKey = psk1=\nAllowedIPs = 0.0.0.0/0 # all\nEndpoint = 198.51.100.10:51820 # us\nPersistentKeepalive = off\n[Peer] # second peer must not overwrite or merge\nPublicKey = p2=\nAllowedIPs = 10.9.0.0/24\nEndpoint = 203.0.113.2:51820\n";
-        let cfg = parse_wireguard_conf(raw).expect("valid config with inline comments & 2 peers");
+        let raw = format!("[Interface] # my interface\nPrivateKey = {K1}\nAddress = 10.2.0.2 # bare ipv4\nMTU = 1380 # proton\n[Peer] # primary\nPublicKey = {K2}\nPresharedKey = {K3}\nAllowedIPs = 0.0.0.0/0 # all\nEndpoint = 198.51.100.10:51820 # us\nPersistentKeepalive = off\n[Peer] # second peer must not overwrite or merge\nPublicKey = {K4}\nAllowedIPs = 10.9.0.0/24\nEndpoint = 203.0.113.2:51820\n");
+        let cfg = parse_wireguard_conf(&raw).expect("valid config with inline comments & 2 peers");
         assert_eq!(cfg.addresses, vec!["10.2.0.2/32"]);
-        assert_eq!(cfg.public_key, "p1=");
-        assert_eq!(cfg.preshared_key.as_deref(), Some("psk1="));
+        assert_eq!(cfg.public_key, K2);
+        assert_eq!(cfg.preshared_key.as_deref(), Some(K3));
         assert_eq!(cfg.endpoint_host, "198.51.100.10");
         assert_eq!(cfg.allowed_ips, vec!["0.0.0.0/0"]);
         assert_eq!(cfg.persistent_keepalive, None);
@@ -323,10 +355,10 @@ mod tests {
 
     #[test]
     fn rejects_invalid_address_and_zero_mtu() {
-        let bad_addr = "[Interface]\nPrivateKey = k=\nAddress = not-an-ip/32\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
-        assert!(parse_wireguard_conf(bad_addr).is_err());
+        let bad_addr = format!("[Interface]\nPrivateKey = {K1}\nAddress = not-an-ip/32\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4:51820\n");
+        assert!(parse_wireguard_conf(&bad_addr).is_err());
 
-        let zero_mtu = "[Interface]\nPrivateKey = k=\nAddress = 10.2.0.2/32\nMTU = 0\n[Peer]\nPublicKey = p=\nEndpoint = 1.2.3.4:51820\n";
-        assert!(parse_wireguard_conf(zero_mtu).is_err());
+        let zero_mtu = format!("[Interface]\nPrivateKey = {K1}\nAddress = 10.2.0.2/32\nMTU = 0\n[Peer]\nPublicKey = {K2}\nEndpoint = 1.2.3.4:51820\n");
+        assert!(parse_wireguard_conf(&zero_mtu).is_err());
     }
 }

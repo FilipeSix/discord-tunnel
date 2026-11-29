@@ -1,0 +1,11 @@
+{
+  "version": "0.5.0",
+  "checks": {
+    "windows_voice_and_go_live_10min": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" },
+    "linux_native_voice_and_go_live_10min": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" },
+    "linux_flatpak_voice_and_go_live_10min": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" },
+    "split_tunneling_and_cleanup": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" },
+    "two_linux_desktop_distros_and_wayland": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" },
+    "polkit_and_keyring_desktop": { "status": "pending", "environment": "", "testedAt": "", "evidence": "" }
+  }
+}

@@ -205,3 +205,5 @@
     *, *::before, *::after { animation: none !important; transition: none !important; scroll-behavior: auto !important; }
   }
 }
+
+.executable-path { overflow-wrap: anywhere; }

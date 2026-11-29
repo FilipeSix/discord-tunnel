@@ -5,7 +5,10 @@ import subprocess
 import sys
 import tarfile
 
-package, deb = map(pathlib.Path, sys.argv[1:])
+package, deb = map(pathlib.Path, sys.argv[1:3])
+architecture = sys.argv[3] if len(sys.argv) > 3 else 'x86_64'
+version = sys.argv[4] if len(sys.argv) > 4 else '0.5.0-1'
+assert architecture in {'x86_64', 'aarch64'}
 expected = {
     'usr/bin/discord-tunnel', 'usr/bin/discord-tunnel-sing-box',
     'usr/lib/discord-tunnel/tun-helper', 'usr/lib/discord-tunnel/sing-box',
@@ -43,7 +46,7 @@ with tarfile.open(fileobj=stream.stdout, mode='r|') as archive:
             metadata.add(name)
         if name == '.PKGINFO':
             info = archive.extractfile(member).read().decode()
-            for value in ['pkgname = discord-tunnel-bin', 'pkgver = 0.5.0-1', 'arch = x86_64', 'depend = polkit', 'depend = iproute2']:
+            for value in ['pkgname = discord-tunnel-bin', f'pkgver = {version}', f'arch = {architecture}', 'depend = polkit', 'depend = iproute2']:
                 assert value in info, value
 assert stream.wait() == 0
 assert seen == expected

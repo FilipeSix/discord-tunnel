@@ -21,13 +21,18 @@ pub const DISCORD_UPDATE_PATH_REGEX: &str = r"(?i)\\Discord(PTB|Canary)?\\Update
 #[cfg(target_os = "linux")]
 pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "Discord",
+    "discord",
     "DiscordPTB",
+    "discordptb",
+    "discord-ptb",
     "DiscordCanary",
+    "discordcanary",
+    "discord-canary",
     "vesktop",
     "Vesktop",
 ];
 #[cfg(target_os = "linux")]
-pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?/|^/snap/discord/|^/app/discord/|/[Vv]esktop/|^/nix/store/[^/]+-([Dd]iscord|[Vv]esktop)[^/]*/";
+pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/bin|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?(/|$)|^/snap/discord/|^/var/lib/snapd/snap/discord/|^/app/discord(-canary)?/|^/var/lib/flatpak/app/(com\.discordapp\.Discord(Canary)?|dev\.vencord\.Vesktop)/|/\.local/share/flatpak/app/(com\.discordapp\.Discord(Canary)?|dev\.vencord\.Vesktop)/|/(\.config|\.local/share|\.local/opt)/[Dd]iscord(PTB|Canary|ptb|canary)?/|/[Vv]esktop/|^/nix/store/[^/]+-([Dd]iscord|[Vv]esktop)[^/]*/";
 
 pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
     "discord.com",
@@ -314,6 +319,24 @@ fn build_tun_config(
     })
 }
 
+/// An exact user-selected process path supplements the built-in process rules.
+/// This only changes routing; the privileged helper never executes this path.
+pub fn apply_custom_discord_path(config: &mut Value, path: Option<&str>) {
+    let Some(path) = path else {
+        return;
+    };
+    if let Some(rules) = config["dns"]["rules"].as_array_mut() {
+        rules.insert(0, json!({"process_path": [path], "server": "remote-dns"}));
+    }
+    let ipv4_only = config["dns"]["strategy"] == "ipv4_only";
+    if let Some(rules) = config["route"]["rules"].as_array_mut() {
+        if ipv4_only {
+            rules.push(json!({"process_path": [path], "ip_version": 6, "action": "reject"}));
+        }
+        rules.push(json!({"process_path": [path], "outbound": "tunnel-out"}));
+    }
+}
+
 pub fn build_singbox_config(mode: SingboxMode<'_>) -> Value {
     match mode {
         SingboxMode::OpenVpnProxy { listen_port, ovpn } => {
@@ -532,7 +555,35 @@ mod tests {
         ];
 
         let dir = tempfile::tempdir().unwrap();
-        for (name, cfg) in cases {
+        for (name, mut cfg) in cases {
+            if name.contains("tun") {
+                let custom = if cfg!(windows) {
+                    r"C:\Portable Discord\Discord.exe"
+                } else {
+                    "/home/test/Portable Discord/Discord"
+                };
+                apply_custom_discord_path(&mut cfg, Some(custom));
+                let rules = cfg["route"]["rules"].as_array().unwrap();
+                assert!(rules
+                    .iter()
+                    .any(|r| r["process_path"] == serde_json::json!([custom])
+                        && r["outbound"] == "tunnel-out"));
+                let reject = rules
+                    .iter()
+                    .position(|r| {
+                        r["inbound"] == serde_json::json!(["probe-in"])
+                            && r["ip_is_private"] == true
+                    })
+                    .unwrap();
+                let forward = rules
+                    .iter()
+                    .position(|r| {
+                        r["inbound"] == serde_json::json!(["probe-in"])
+                            && r["outbound"] == "tunnel-out"
+                    })
+                    .unwrap();
+                assert!(reject < forward);
+            }
             let path = dir.path().join(name);
             std::fs::write(&path, serde_json::to_string_pretty(&cfg).unwrap()).unwrap();
             let output = Command::new(&singbox)

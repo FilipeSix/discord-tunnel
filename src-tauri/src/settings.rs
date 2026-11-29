@@ -50,6 +50,8 @@ pub struct WireGuardProfile {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppSettings {
+    #[serde(default)]
+    pub custom_discord_path: Option<String>,
     pub mode: TunnelMode,
     pub transport: TransportMode,
     pub country: String,
@@ -71,6 +73,7 @@ pub struct AppSettings {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            custom_discord_path: None,
             mode: TunnelMode::Quick,
             transport: TransportMode::Proxy,
             country: "AUTO".to_string(),
@@ -94,6 +97,23 @@ pub fn load_settings(path: &Path) -> AppSettings {
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    let mut disk = settings.clone();
+    disk.wireguard_profiles
+        .retain(|p| !crate::session_secrets::is_session(&p.encrypted_conf));
+    if disk
+        .wireguard_conf_raw
+        .as_deref()
+        .is_some_and(crate::session_secrets::is_session)
+    {
+        disk.wireguard_conf_raw = disk
+            .wireguard_profiles
+            .first()
+            .map(|p| p.encrypted_conf.clone());
+        disk.wireguard_label = disk.wireguard_profiles.first().map(|p| p.label.clone());
+        disk.selected_wireguard_profile_id = disk.wireguard_profiles.first().map(|p| p.id.clone());
+        disk.auto_connect_on_start = false;
+    }
+    let settings = &disk;
     let opaque =
         |s: &str| s.is_empty() || s.starts_with("dpapi:") || s.starts_with("secret-service:");
     if settings
@@ -123,6 +143,50 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn session_profiles_never_reach_settings_or_replace_the_persisted_selection() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let reference = crate::session_secrets::protect("PrivateKey=memory-secret").unwrap();
+        let settings = AppSettings {
+            wireguard_conf_raw: Some(reference.clone()),
+            wireguard_label: Some("temporary".into()),
+            selected_wireguard_profile_id: Some("temporary".into()),
+            auto_connect_on_start: true,
+            wireguard_profiles: vec![
+                WireGuardProfile {
+                    id: "saved".into(),
+                    label: "saved".into(),
+                    encrypted_conf: "dpapi:protected".into(),
+                },
+                WireGuardProfile {
+                    id: "temporary".into(),
+                    label: "temporary".into(),
+                    encrypted_conf: reference.clone(),
+                },
+            ],
+            ..AppSettings::default()
+        };
+        save_settings(&path, &settings).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            !text.contains("memory-secret")
+                && !text.contains("ram:")
+                && !text.contains("temporary")
+        );
+        let loaded = load_settings(&path);
+        assert_eq!(
+            loaded.selected_wireguard_profile_id.as_deref(),
+            Some("saved")
+        );
+        assert!(!loaded.auto_connect_on_start);
+        assert_eq!(settings.wireguard_profiles.len(), 2);
+        assert_eq!(
+            crate::session_secrets::unprotect(&reference).unwrap(),
+            "PrivateKey=memory-secret"
+        );
+        crate::session_secrets::remove(&reference);
+    }
     #[test]
     fn refuses_to_persist_an_unprotected_profile() {
         let dir = tempfile::tempdir().unwrap();
@@ -167,6 +231,7 @@ mod tests {
         assert!(!def.auto_connect_on_start);
 
         let updated = AppSettings {
+            custom_discord_path: None,
             mode: TunnelMode::WireGuard,
             transport: TransportMode::Tun,
             country: "US".to_string(),

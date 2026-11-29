@@ -27,9 +27,9 @@ use windows_sys::Win32::{
 };
 
 use crate::diagnostics::{sanitize_logs, HealthSnapshot};
-use crate::dpapi::unprotect_secret;
 use crate::job_object::KillOnCloseJob;
 use crate::quality::{now_secs, ServerHistory};
+use crate::session_secrets::unprotect as unprotect_secret;
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
 use crate::singbox_config::ProbeConfig;
 use crate::singbox_config::{build_singbox_config, SingboxMode};
@@ -1232,6 +1232,7 @@ impl TunnelManager {
                         (&peer_ip, server.openvpn.server_port),
                         Some(server.ping_ms as u64),
                         gen,
+                        settings,
                     )
                     .await
                 }
@@ -1326,6 +1327,7 @@ impl TunnelManager {
                     (&peer_ip, wg.endpoint_port),
                     None,
                     gen,
+                    settings,
                 )
                 .await?
             }
@@ -1351,7 +1353,6 @@ impl TunnelManager {
         attempt: usize,
     ) -> Result<TunnelState, String> {
         let session_id = format!("{gen}-{attempt}");
-        let cfg_path = runtime_dir.join(format!("config-{session_id}.json"));
         let log_path = runtime_dir.join(format!("singbox-{session_id}.log"));
         cleanup_old_logs(runtime_dir, &log_path);
         self.inner.lock().await.last_log_path = Some(log_path.clone());
@@ -1362,25 +1363,8 @@ impl TunnelManager {
 
         let cfg_text = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Falha ao serializar config sing-box: {e}"))?;
-        crate::private_fs::write_private(&cfg_path, cfg_text)
-            .map_err(|e| format!("Falha ao salvar configuração temporária: {e}"))?;
-
-        let check = Command::new(singbox)
-            .args(["check", "-c"])
-            .arg(&cfg_path)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-            .map_err(|e| format!("Falha ao validar config no sing-box: {e}"))?;
-        if !check.status.success() {
-            let _ = std::fs::remove_file(&cfg_path);
-            let stderr = String::from_utf8_lossy(&check.stderr);
-            return Err(format!(
-                "Configuração rejeitada pelo sing-box: {}",
-                stderr.trim()
-            ));
-        }
-
-        let active = spawn_direct_singbox(singbox, binaries_dir, &cfg_path, &log_path)?;
+        crate::engine_config::check(singbox, cfg_text.as_bytes())?;
+        let active = spawn_direct_singbox(singbox, binaries_dir, cfg_text.as_bytes(), &log_path)?;
         self.wait_and_verify_active(
             active,
             socks_port,
@@ -1406,6 +1390,7 @@ impl TunnelManager {
         ping_target: (&str, u16),
         reported_ping_ms: Option<u64>,
         gen: u64,
+        settings: &AppSettings,
     ) -> Result<TunnelState, String> {
         {
             let probe_password = random_hex_token(16)?;
@@ -1418,6 +1403,12 @@ impl TunnelManager {
                 endpoint,
                 resolved_peer_ip: resolved_peer_ip.to_string(),
                 probe: probe.clone(),
+                custom_discord_path: settings.custom_discord_path.clone(),
+                session_only: settings
+                    .wireguard_conf_raw
+                    .as_deref()
+                    .is_some_and(crate::session_secrets::is_session)
+                    && settings.mode == TunnelMode::WireGuard,
             };
 
             #[cfg(windows)]
@@ -1550,7 +1541,7 @@ impl TunnelManager {
 fn spawn_direct_singbox(
     singbox: &Path,
     binaries_dir: &Path,
-    cfg_path: &Path,
+    config: &[u8],
     log_path: &Path,
 ) -> Result<ActiveProcess, String> {
     let job = KillOnCloseJob::new().map_err(|e| format!("Falha ao criar Win32 Job Object: {e}"))?;
@@ -1559,11 +1550,10 @@ fn spawn_direct_singbox(
         .unwrap_or_else(|_| Stdio::null());
 
     let mut child = Command::new(singbox)
-        .args(["run", "-c"])
-        .arg(cfg_path)
+        .args(["run", "-c", "stdin"])
         .current_dir(binaries_dir)
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+        .stdin(Stdio::piped())
         .stdout(Stdio::null())
         .stderr(stderr_stdio)
         .spawn()
@@ -1573,10 +1563,11 @@ fn spawn_direct_singbox(
         let _ = child.wait();
         return Err(format!("Falha ao vincular sing-box ao Job Object: {e}"));
     }
+    crate::engine_config::feed(&mut child, config)?;
     Ok(ActiveProcess::Direct {
         child,
         _job: job,
-        session_files: vec![cfg_path.to_path_buf()],
+        session_files: Vec::new(),
     })
 }
 
