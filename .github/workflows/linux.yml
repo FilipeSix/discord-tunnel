@@ -255,6 +255,23 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           pnpm tauri build -- --locked
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Stage Windows preview installers and checksums
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path windows-artifacts | Out-Null
+          Copy-Item src-tauri/target/release/bundle/nsis/*-setup.exe windows-artifacts/
+          Copy-Item src-tauri/target/release/bundle/msi/*.msi windows-artifacts/
+          $lines = Get-ChildItem windows-artifacts -File | Sort-Object Name | ForEach-Object {
+            $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLowerInvariant()
+            "$hash  $($_.Name)"
+          }
+          [System.IO.File]::WriteAllLines((Join-Path (Resolve-Path windows-artifacts).Path 'SHA256SUMS.txt'), $lines, (New-Object System.Text.UTF8Encoding($false)))
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: windows-installers-preview
+          path: windows-artifacts/*
+          if-no-files-found: error
       - name: Save Windows Rust cache
         if: always() && steps.windows-cache.outputs.cache-hit != 'true'
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830

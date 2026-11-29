@@ -6,6 +6,10 @@ variação entre as amostras e penalidade por testes sem resposta. A busca reser
 espaço para países diferentes. Uma porta TCP silenciosa continua sem excluir um
 servidor OpenVPN UDP.
 
+O CI do PR preserva os instaladores Windows NSIS/MSI com SHA256SUMS.txt em
+`windows-installers-preview`, além dos pacotes Linux x64/ARM64 e pacman. Esses
+artefatos são builds de prévia; uma nova release estável não é criada pelo PR.
+
 Antes de uma conexão Quick automática, até três candidatos são comparados usando
 túneis Proxy separados, no máximo dois simultaneamente e com orçamento total de
 20 segundos. Cada candidato precisa confirmar uma saída fora do Brasil e pelo
