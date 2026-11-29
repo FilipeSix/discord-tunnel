@@ -16,6 +16,8 @@ túneis Proxy separados, no máximo dois simultaneamente e com orçamento total 
 menos duas respostas HTTPS ao endpoint público `/api/v10/gateway` do Discord.
 Esses testes não reiniciam o Discord nem pedem elevação; o TUN é iniciado somente
 para o candidato final. Cancelamento e timeout encerram os motores de teste.
+Os peers OpenVPN de teste e do Proxy final são resolvidos, validados como IPs
+públicos e fixados na configuração entregue ao motor.
 Uma escolha manual de servidor é respeitada e pula a comparação automática.
 Se a comparação não produzir resultados suficientes, a ordem TCP continua sendo
 o fallback. Falhas dos verificadores não são registradas como perda de pacotes.

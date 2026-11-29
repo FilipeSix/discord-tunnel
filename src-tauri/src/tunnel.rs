@@ -657,9 +657,10 @@ impl TunnelManager {
                 let _workspace = ProbeWorkspace(runtime.clone());
                 let probe = TunnelManager::new();
                 let port = pick_free_loopback_port().ok()?;
+                let peer = resolve_openvpn_peer(&server.openvpn).await.ok()?;
                 let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
                     listen_port: port,
-                    ovpn: &server.openvpn,
+                    ovpn: &peer,
                 });
                 let result = tokio::time::timeout(
                     Duration::from_secs(14),
@@ -1430,10 +1431,10 @@ impl TunnelManager {
 
             let launch_res = match settings.transport {
                 TransportMode::Proxy => {
-                    let _ = resolve_peer_ip(&server.openvpn.server).await?;
+                    let peer = resolve_openvpn_peer(&server.openvpn).await?;
                     let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
                         listen_port: port,
-                        ovpn: &server.openvpn,
+                        ovpn: &peer,
                     });
                     self.launch_proxy_and_verify(
                         singbox,
@@ -1905,6 +1906,14 @@ fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProce
     crate::tun_helper::spawn(req).map(ActiveProcess::LinuxTun)
 }
 
+async fn resolve_openvpn_peer(
+    ovpn: &crate::vpngate::OpenVpnConfig,
+) -> Result<crate::vpngate::OpenVpnConfig, String> {
+    let mut pinned = ovpn.clone();
+    pinned.server = resolve_peer_ip(&ovpn.server).await?;
+    Ok(pinned)
+}
+
 async fn resolve_peer_ip(host: &str) -> Result<String, String> {
     if let Ok(ip) = host.parse::<IpAddr>() {
         if !is_public_unicast_ip(ip) {
@@ -2043,6 +2052,20 @@ mod tests {
                 client_key_pem: String::new(),
             },
         }
+    }
+
+    #[tokio::test]
+    async fn route_tests_and_final_proxy_pin_only_validated_public_peers() {
+        let mut peer = quality_node("node", "US", "tcp").openvpn;
+        assert_eq!(
+            resolve_openvpn_peer(&peer).await.unwrap().server,
+            "198.51.100.10"
+        );
+        for private in ["127.0.0.1", "10.1.2.3", "::1", "192.168.1.1"] {
+            peer.server = private.into();
+            assert!(resolve_openvpn_peer(&peer).await.is_err());
+        }
+        assert!(resolve_openvpn_peer(&peer).await.is_err());
     }
 
     #[test]
