@@ -173,7 +173,7 @@ export function StatusPanel({
         </select>
       </div>
       </div>
-      {isLinux && <p className="health-line">{settings.tunUnavailableReason ?? 'Linux: TUN disponível com autorização Polkit. Proxy leve aceita Discord nativo, Flatpak e Snap.'}</p>}
+      {isLinux && <p className="health-line">{settings.tunUnavailableReason ?? (tunAvailable ? 'Linux: TUN disponível com autorização Polkit. Proxy leve aceita Discord nativo, Flatpak e Snap.' : 'Linux: Proxy leve disponível. Instale o pacote nativo e Polkit para usar TUN.')}</p>}
     </section>
 
     <details className="panel preferences-panel">

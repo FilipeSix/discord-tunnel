@@ -298,7 +298,7 @@ fn restart_active_discords(socks_port: Option<u16>, error_if_missing: bool) -> R
     if targets.is_empty() {
         if error_if_missing {
             return Err(if cfg!(target_os = "linux") {
-                "Nenhuma instalação nativa do Discord encontrada. Abra o Discord pelo launcher uma vez. Flatpak e Snap ainda não são suportados."
+                "Nenhuma instalação do Discord encontrada. Abra o Discord uma vez e tente novamente (nativo, Flatpak ou Snap)."
             } else {
                 "Nenhuma instalação do Discord encontrada em %LocalAppData%."
             }.to_string());

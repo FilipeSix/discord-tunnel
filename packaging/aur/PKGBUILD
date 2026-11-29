@@ -1,0 +1,29 @@
+# Release template. Fill both pinned hashes from that release's SHA256SUMS.txt
+# with scripts/update-aur.py; makepkg refuses the placeholder values.
+pkgname=discord-tunnel-bin
+pkgver=0.5.0
+pkgrel=1
+pkgdesc='Uma rota gratuita dedicada ao Discord, com Proxy e TUN Polkit'
+arch=('x86_64' 'aarch64')
+url='https://github.com/FilipeSix/discord-tunnel'
+license=('custom')
+depends=('gtk3' 'webkit2gtk-4.1' 'libayatana-appindicator' 'polkit' 'iproute2' 'xdg-utils')
+optdepends=('gnome-keyring: Secret Service para perfis WireGuard' 'kwallet: Secret Service no Plasma' 'keepassxc: provedor alternativo de Secret Service')
+provides=('discord-tunnel')
+conflicts=('discord-tunnel')
+options=('!strip')
+source_x86_64=("discord-tunnel-${pkgver}-amd64.deb::${url}/releases/download/v${pkgver}/Discord%20Tunnel_${pkgver}_amd64.deb")
+source_aarch64=("discord-tunnel-${pkgver}-arm64.deb::${url}/releases/download/v${pkgver}/Discord%20Tunnel_${pkgver}_arm64.deb")
+sha256sums_x86_64=('RELEASE_SHA256_X86_64_REQUIRED')
+sha256sums_aarch64=('RELEASE_SHA256_AARCH64_REQUIRED')
+
+package() {
+  local debarch=amd64
+  [[ $CARCH == aarch64 ]] && debarch=arm64
+  local payload
+  payload=$(bsdtar -tf "$srcdir/discord-tunnel-${pkgver}-${debarch}.deb" | sed -n '/^data\.tar\./p')
+  [[ -n $payload ]] || return 1
+  bsdtar -xOf "$srcdir/discord-tunnel-${pkgver}-${debarch}.deb" "$payload" | bsdtar -xf - -C "$pkgdir"
+  install -dm755 "$pkgdir/usr/share/licenses/$pkgname"
+  # The upstream package supplies the desktop entry, icon and fixed Polkit helper.
+}

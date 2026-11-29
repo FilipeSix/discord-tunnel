@@ -33,6 +33,15 @@ impl PlatformCommandExt for Command {
                 if libc::getppid() != parent {
                     libc::_exit(1);
                 }
+                // Bound diagnostic output even if a remote endpoint induces a
+                // repetitive error. A supervisor still cleans up a TUN child.
+                let limit = libc::rlimit {
+                    rlim_cur: 8 * 1024 * 1024,
+                    rlim_max: 8 * 1024 * 1024,
+                };
+                if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                    return Err(io::Error::last_os_error());
+                }
                 Ok(())
             })
         }

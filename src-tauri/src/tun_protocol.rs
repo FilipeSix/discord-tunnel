@@ -69,3 +69,65 @@ pub fn validate_tun_request(req: &TunHelperRequest) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn request() -> TunHelperRequest {
+        TunHelperRequest {
+            resolved_peer_ip: "1.1.1.1".into(),
+            probe: ProbeConfig {
+                port: 10809,
+                username: "probe".into(),
+                password: "0123456789abcdef0123456789abcdef".into(),
+            },
+            endpoint: TunEndpointPayload::WireGuard {
+                wg: WireGuardConfig {
+                    private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+                    public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                    addresses: vec!["10.2.0.2/32".into()],
+                    dns: vec![],
+                    mtu: Some(1280),
+                    preshared_key: None,
+                    endpoint_host: "vpn.example".into(),
+                    endpoint_port: 51820,
+                    allowed_ips: vec!["0.0.0.0/0".into()],
+                    persistent_keepalive: None,
+                },
+            },
+        }
+    }
+    #[test]
+    fn privileged_validator_rejects_private_peers_weak_auth_and_malformed_keys() {
+        let valid = request();
+        assert!(validate_tun_request(&valid).is_ok());
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "169.254.169.254",
+            "::1",
+            "224.0.0.1",
+            "invalid",
+        ] {
+            let mut req = valid.clone();
+            req.resolved_peer_ip = ip.into();
+            assert!(validate_tun_request(&req).is_err());
+        }
+        let mut req = valid.clone();
+        req.probe.password = "short".into();
+        assert!(validate_tun_request(&req).is_err());
+        let mut req = valid.clone();
+        req.probe.port = 22;
+        assert!(validate_tun_request(&req).is_err());
+        let mut req = valid.clone();
+        if let TunEndpointPayload::WireGuard { wg } = &mut req.endpoint {
+            wg.private_key = "arbitrary-string".into();
+        }
+        assert!(validate_tun_request(&req).is_err());
+        let mut req = valid;
+        if let TunEndpointPayload::WireGuard { wg } = &mut req.endpoint {
+            wg.addresses = vec!["10.2.0.2/999".into()];
+        }
+        assert!(validate_tun_request(&req).is_err());
+    }
+}

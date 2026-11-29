@@ -123,6 +123,25 @@ pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()>
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_to_persist_an_unprotected_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings {
+            wireguard_conf_raw: Some("[Interface]\nPrivateKey=plaintext".into()),
+            ..AppSettings::default()
+        };
+        assert!(save_settings(&path, &settings).is_err());
+        assert!(!path.exists());
+        settings.wireguard_conf_raw = None;
+        settings.wireguard_profiles.push(WireGuardProfile {
+            id: "test".into(),
+            label: "test".into(),
+            encrypted_conf: "plaintext".into(),
+        });
+        assert!(save_settings(&path, &settings).is_err());
+        assert!(!path.exists());
+    }
 
     #[test]
     fn transport_capabilities_are_enforced_in_the_backend() {

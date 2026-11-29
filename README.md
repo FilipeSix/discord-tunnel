@@ -2,7 +2,7 @@
 
 ## Desenvolvimento atual (0.5.0 — prévia Linux)
 
-A versão publicada para Windows é a 0.4.1. A próxima versão acrescenta uma implementação inicial para Linux x86_64, priorizando Arch e Discord nativo, em Proxy leve. Perfis usam o Secret Service da sessão, e o início automático usa XDG Autostart. TUN, Flatpak e Snap ainda não são suportados no Linux. Consulte [instalação, dependências e validação Linux](docs/linux.md).
+A versão publicada para Windows é a 0.4.1. A prévia 0.5.0 acrescenta suporte Linux x64/ARM64, descoberta de Discord nativo/Flatpak/Snap, Secret Service por D-Bus e TUN com helper Polkit em pacotes nativos. Builds usam glibc 2.35 e OpenSSL estático no Linux. AppImage permanece em Proxy leve. A validação real em múltiplas distros, voz e Go Live ainda está pendente. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
 
 ## Recursos da base 0.4.1
 

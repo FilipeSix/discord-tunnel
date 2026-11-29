@@ -56,7 +56,17 @@ fn flatpak_pids(tool: &Path, app_id: &str) -> Vec<u32> {
     else {
         return vec![];
     };
-    String::from_utf8_lossy(&output.stdout)
+    parse_flatpak_pids(&String::from_utf8_lossy(&output.stdout), app_id, |pid| {
+        std::fs::metadata(format!("/proc/{pid}"))
+            .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+    })
+}
+
+fn parse_flatpak_pids(output: &str, app_id: &str, owned: impl Fn(u32) -> bool) -> Vec<u32> {
+    if !FLATPAK_IDS.contains(&app_id) {
+        return vec![];
+    }
+    output
         .lines()
         .filter_map(|line| {
             let mut fields = line.split_whitespace();
@@ -64,10 +74,7 @@ fn flatpak_pids(tool: &Path, app_id: &str) -> Vec<u32> {
                 return None;
             }
             let pid = fields.next()?.parse::<u32>().ok()?;
-            std::fs::metadata(format!("/proc/{pid}"))
-                .ok()
-                .filter(|m| m.uid() == unsafe { libc::geteuid() })
-                .map(|_| pid)
+            owned(pid).then_some(pid)
         })
         .collect()
 }
@@ -221,7 +228,12 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
         found.push(DiscordInstallation {
             channel: channel.into(),
             exe_name: path.file_name().unwrap().to_string_lossy().into(),
-            running: !exact_pids(&path).is_empty(),
+            running: !exact_pids(if snap {
+                Path::new("/snap/discord/current/usr/share/discord/Discord")
+            } else {
+                &path
+            })
+            .is_empty(),
             kind: if snap {
                 InstallationKind::Snap
             } else if script {
@@ -353,6 +365,22 @@ fn launch(mut cmd: Command, prefix: &[&str], socks_port: Option<u16>) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn flatpak_matches_only_exact_allowed_ids_and_owned_pids() {
+        let table = "com.discordapp.Discord 123\ncom.discordapp.DiscordCanary 124\ncom.discordapp.Discord 999\ncom.discordapp.Discord.evil 125\n";
+        assert_eq!(
+            parse_flatpak_pids(table, "com.discordapp.Discord", |pid| pid == 123),
+            vec![123]
+        );
+        assert!(parse_flatpak_pids(table, "com.discordapp.Discord.evil", |_| true).is_empty());
+        assert!(parse_flatpak_pids(table, "--help", |_| true).is_empty());
+        assert!(parse_flatpak_pids(
+            "com.discordapp.Discord nope",
+            "com.discordapp.Discord",
+            |_| true
+        )
+        .is_empty());
+    }
     #[test]
     fn cached_runtime_detection_ignores_nonexecutables_and_symlink_escapes() {
         use std::os::unix::fs::symlink;

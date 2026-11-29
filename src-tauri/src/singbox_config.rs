@@ -194,6 +194,16 @@ fn build_tun_config(
             peer_cidr(resolved_peer_ip)
         ]
     })];
+    #[cfg(target_os = "linux")]
+    {
+        // Dedicated indices avoid sing-tun removing another VPN's default
+        // policy range during shutdown. The root helper checks for collisions.
+        inbounds[0]["iproute2_table_index"] = json!(20235);
+        inbounds[0]["iproute2_rule_index"] = json!(30235);
+        // Keep the desktop's systemd-resolved configuration intact. DNS packets
+        // that reach this TUN are still handled by the explicit hijack-dns rule.
+        inbounds[0]["dns_mode"] = json!("disabled");
+    }
 
     let mut dns_rules = vec![
         json!({

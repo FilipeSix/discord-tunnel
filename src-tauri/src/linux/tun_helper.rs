@@ -12,11 +12,14 @@ use std::{
     io::{BufRead, BufReader, Read, Write},
     os::{
         fd::AsRawFd,
-        unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+        unix::fs::{MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
-    process::{Child, ChildStdin, Command, Stdio},
-    sync::atomic::{AtomicBool, Ordering},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -65,15 +68,31 @@ pub fn unavailable_reason() -> Option<String> {
 
 pub struct Session {
     child: Child,
-    control: Option<ChildStdin>,
+    cancelled: Arc<AtomicBool>,
+    writer: Option<std::thread::JoinHandle<()>>,
+    stopped: bool,
 }
 impl Session {
     pub fn exited(&mut self) -> bool {
         self.child.try_wait().ok().flatten().is_some()
     }
     pub fn stop(&mut self) {
-        if let Some(mut pipe) = self.control.take() {
-            let _ = pipe.write_all(b"STOP\n");
+        if self.stopped {
+            return;
+        }
+        self.stopped = true;
+        self.cancelled.store(true, Ordering::Relaxed);
+        if let Some(writer) = self.writer.take() {
+            let _ = writer.join();
+        }
+        // Before authentication pkexec is still owned by the GUI's user. After
+        // authentication STOP/EOF and pidfd are handled by the root supervisor.
+        if fs::metadata(format!("/proc/{}", self.child.id()))
+            .is_ok_and(|m| m.uid() == unsafe { libc::geteuid() })
+        {
+            unsafe {
+                libc::kill(self.child.id() as i32, libc::SIGTERM);
+            }
         }
         let deadline = Instant::now() + Duration::from_secs(6);
         while !self.exited() && Instant::now() < deadline {
@@ -92,7 +111,7 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
         return Err(reason);
     }
     validate_tun_request(&request)?;
-    let data = serde_json::to_vec(&Envelope {
+    let mut data = serde_json::to_vec(&Envelope {
         gui_pid: std::process::id(),
         token: crate::tunnel::random_hex_token(16)?,
         request,
@@ -108,19 +127,45 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
         .stderr(Stdio::null())
         .spawn()
         .map_err(|_| "Não foi possível abrir a autenticação Polkit.")?;
+    data.push(b'\n');
     let mut pipe = child.stdin.take().ok_or("Canal TUN indisponível.")?;
-    if pipe
-        .write_all(&data)
-        .and_then(|_| pipe.write_all(b"\n"))
-        .is_err()
+    let flags = unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL) };
+    if flags < 0
+        || unsafe { libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0
     {
-        drop(pipe);
+        let _ = child.kill();
         let _ = child.wait();
-        return Err("A autenticação TUN foi cancelada.".into());
+        return Err("Canal TUN indisponível.".into());
     }
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancel = cancelled.clone();
+    let writer = std::thread::spawn(move || {
+        let mut offset = 0;
+        let deadline = Instant::now() + Duration::from_secs(120);
+        while offset < data.len() && !cancel.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match pipe.write(&data[offset..]) {
+                Ok(0) => return,
+                Ok(n) => offset += n,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(20))
+                }
+                Err(_) => return,
+            }
+        }
+        if offset != data.len() {
+            return;
+        } // closes pipe; truncated input is rejected.
+        drop(data);
+        while !cancel.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = pipe.write_all(b"STOP\n"); // EOF also triggers shutdown.
+    });
     Ok(Session {
         child,
-        control: Some(pipe),
+        cancelled,
+        writer: Some(writer),
+        stopped: false,
     })
 }
 
@@ -196,6 +241,87 @@ impl Drop for Engine {
     }
 }
 
+// sing-tun uses the inclusive rule-index..rule-index+10 range. Reserve it
+// explicitly and refuse collisions before starting. On a sidecar crash the TUN
+// fd closes in the kernel; this guard removes the remaining app policy rules.
+struct RoutingGuard {
+    ip: PathBuf,
+    armed: bool,
+}
+impl RoutingGuard {
+    fn rules(&self, family: &str) -> Result<Vec<serde_json::Value>, String> {
+        let output = Command::new(&self.ip)
+            .args(["-j", family, "rule", "show"])
+            .env_clear()
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output()
+            .map_err(|_| "Falha ao consultar regras de rede.")?;
+        if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 {
+            return Err("Falha ao consultar regras de rede.".into());
+        }
+        serde_json::from_slice(&output.stdout).map_err(|_| "Resposta de rede inválida.".into())
+    }
+    fn reserve() -> Result<Self, String> {
+        let ip = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+            .iter()
+            .find_map(|p| trusted(Path::new(p)).ok())
+            .ok_or("Instale iproute2 para usar TUN.")?;
+        let guard = Self { ip, armed: false };
+        for family in ["-4", "-6"] {
+            if guard
+                .rules(family)?
+                .iter()
+                .any(|r| reserved_rule(r) || r["table"].as_u64() == Some(20235))
+            {
+                return Err("As regras de rede reservadas ao Discord Tunnel estão ocupadas. Encerre a sessão anterior.".into());
+            }
+            let output = Command::new(&guard.ip)
+                .args(["-j", family, "route", "show", "table", "20235"])
+                .env_clear()
+                .stderr(Stdio::null())
+                .output()
+                .map_err(|_| "Falha ao consultar rotas.")?;
+            // iproute2 returns an error for a table that does not exist yet.
+            if output.status.success()
+                && !serde_json::from_slice::<Vec<serde_json::Value>>(&output.stdout)
+                    .map_err(|_| "Rotas inválidas.")?
+                    .is_empty()
+            {
+                return Err("A tabela de rotas do TUN já está ocupada.".into());
+            }
+        }
+        Ok(guard)
+    }
+}
+fn reserved_rule(rule: &serde_json::Value) -> bool {
+    rule["priority"]
+        .as_u64()
+        .is_some_and(|p| (30235..=30245).contains(&p))
+}
+impl Drop for RoutingGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for family in ["-4", "-6"] {
+            if let Ok(rules) = self.rules(family) {
+                for rule in rules.iter().filter(|r| reserved_rule(r)) {
+                    if let Some(priority) = rule["priority"].as_u64() {
+                        let _ = Command::new(&self.ip)
+                            .args([family, "rule", "del", "priority", &priority.to_string()])
+                            .env_clear()
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+}
+
 pub fn run() -> Result<(), String> {
     if unsafe { libc::geteuid() } != 0
         || std::env::args().skip(1).collect::<Vec<_>>() != ["--tun-helper"]
@@ -216,6 +342,14 @@ pub fn run() -> Result<(), String> {
         .map_err(|_| "UID inválido.")?;
     if uid == 0 {
         return Err("A interface deve executar sem root.".into());
+    }
+    unsafe {
+        let mut action: libc::sigaction = std::mem::zeroed();
+        action.sa_sigaction = stop_signal as *const () as usize;
+        libc::sigemptyset(&mut action.sa_mask);
+        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
+        libc::umask(0o077);
     }
     // All reads are bounded; EOF from the GUI is also STOP. The first request
     // cannot block the elevated process forever while waiting for input.
@@ -277,6 +411,7 @@ pub fn run() -> Result<(), String> {
         return Err("A interface discord-tun já existe. Encerre a sessão anterior.".into());
     }
     let rt = runtime()?;
+    let mut routing = RoutingGuard::reserve()?;
     let mut config = match &env.request.endpoint {
         TunEndpointPayload::OpenVpn { ovpn } => build_singbox_config(SingboxMode::OpenVpnTun {
             ovpn,
@@ -309,15 +444,11 @@ pub fn run() -> Result<(), String> {
     if !status.success() {
         return Err("Configuração TUN rejeitada pelo sing-box.".into());
     }
-    unsafe {
-        let mut action: libc::sigaction = std::mem::zeroed();
-        action.sa_sigaction = stop_signal as *const () as usize;
-        libc::sigemptyset(&mut action.sa_mask);
-        libc::sigaction(libc::SIGTERM, &action, std::ptr::null_mut());
-        libc::sigaction(libc::SIGINT, &action, std::ptr::null_mut());
-        libc::umask(0o077);
+    if STOP.load(Ordering::Relaxed) {
+        return Ok(());
     }
     let log = crate::private_fs::private_file(&rt.log).map_err(|_| "Falha no log privado.")?;
+    routing.armed = true;
     let child = Command::new(&sidecar)
         .args(["run", "-c"])
         .arg(&rt.config)
@@ -367,5 +498,118 @@ mod tests {
             r#"{"guiPid":1,"token":"test","executable":"/tmp/root"}"#
         )
         .is_err());
+    }
+
+    #[test]
+    #[ignore = "requires root in an isolated network namespace"]
+    fn isolated_tun_cleanup_after_stop_and_sidecar_crash() {
+        assert_eq!(unsafe { libc::geteuid() }, 0);
+        assert_eq!(
+            std::env::var("DISCORD_TUNNEL_ISOLATED_TEST").as_deref(),
+            Ok("1")
+        );
+        assert_ne!(
+            fs::read_link("/proc/self/ns/net").unwrap(),
+            fs::read_link("/proc/1/ns/net").unwrap(),
+            "Never run this test on the host network"
+        );
+        let ip = ["/usr/sbin/ip", "/usr/bin/ip", "/sbin/ip", "/bin/ip"]
+            .iter()
+            .find_map(|p| trusted(Path::new(p)).ok())
+            .unwrap();
+        for args in [
+            vec!["link", "set", "lo", "up"],
+            vec!["link", "add", "test-uplink", "type", "dummy"],
+            vec!["addr", "add", "198.18.0.2/24", "dev", "test-uplink"],
+            vec!["link", "set", "test-uplink", "up"],
+            vec!["route", "add", "default", "via", "198.18.0.1"],
+        ] {
+            assert!(Command::new(&ip).args(args).status().unwrap().success());
+        }
+        let binary = crate::tunnel::find_singbox_binary(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"),
+        )
+        .unwrap();
+        let wg = crate::wireguard::WireGuardConfig {
+            private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
+            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            addresses: vec!["10.77.0.2/32".into()],
+            dns: vec![],
+            mtu: Some(1280),
+            preshared_key: None,
+            endpoint_host: "1.1.1.1".into(),
+            endpoint_port: 51820,
+            allowed_ips: vec!["0.0.0.0/0".into()],
+            persistent_keepalive: None,
+        };
+        let probe = crate::singbox_config::ProbeConfig {
+            port: 29193,
+            username: "probe".into(),
+            password: "isolated-test-password".into(),
+        };
+        for crash in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let config = dir.path().join("config.json");
+            let cfg = build_singbox_config(SingboxMode::WireGuardTun {
+                wg: &wg,
+                resolved_peer_ip: "1.1.1.1",
+                probe: Some(&probe),
+            });
+            crate::private_fs::write_private(&config, serde_json::to_vec(&cfg).unwrap()).unwrap();
+            let mut routes = RoutingGuard::reserve().unwrap();
+            let before4 = routes.rules("-4").unwrap();
+            let before6 = routes.rules("-6").unwrap();
+            routes.armed = true;
+            let child = Command::new(&binary)
+                .args(["run", "-c"])
+                .arg(&config)
+                .creation_flags(0)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let mut engine = Engine(child);
+            let mut ready = false;
+            for _ in 0..100 {
+                if engine.0.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::net::TcpStream::connect(("127.0.0.1", probe.port)).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(ready, "TUN did not start in the isolated namespace");
+            let mut stream = std::net::TcpStream::connect(("127.0.0.1", probe.port)).unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            stream.write_all(&[5, 1, 0]).unwrap();
+            let mut reply = [0; 2];
+            stream.read_exact(&mut reply).unwrap();
+            assert_eq!(
+                reply,
+                [5, 255],
+                "probe must reject unauthenticated SOCKS clients"
+            );
+            if crash {
+                engine.0.kill().unwrap();
+                engine.0.wait().unwrap();
+            }
+            drop(engine);
+            drop(routes);
+            let clean = RoutingGuard::reserve().unwrap();
+            assert_eq!(clean.rules("-4").unwrap(), before4);
+            assert_eq!(clean.rules("-6").unwrap(), before6);
+            let links = Command::new(&ip)
+                .args(["link", "show", "dev", "discord-tun"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap();
+            assert!(!links.success(), "orphan TUN interface");
+        }
     }
 }

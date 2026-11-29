@@ -1409,8 +1409,10 @@ impl TunnelManager {
             };
 
             #[cfg(windows)]
-            self.inner.lock().await.last_log_path =
-                Some(elevated_runtime_dir().join("singbox-tun.log"));
+            {
+                self.inner.lock().await.last_log_path =
+                    Some(elevated_runtime_dir().join("singbox-tun.log"));
+            }
 
             let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
                 .await

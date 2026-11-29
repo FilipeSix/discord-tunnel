@@ -70,6 +70,13 @@ jobs:
           '
       - name: Stage the fixed Polkit helper
         run: bash scripts/stage-linux-helper.sh
+      - name: Verify live VPNGate TLS compatibility
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib live_vpngate_fetch_succeeds_with_native_tls -- --ignored
+      - name: TUN cleanup and probe authentication in an isolated network
+        run: |
+          testbin=$(find src-tauri/target/release/deps -maxdepth 1 -type f -name 'discord_tunnel_lib-*' -executable -print -quit)
+          test -n "$testbin"
+          sudo unshare --net --mount --fork env DISCORD_TUNNEL_ISOLATED_TEST=1 "$testbin" tun_helper::tests::isolated_tun_cleanup_after_stop_and_sidecar_crash --ignored --exact --nocapture
       - name: Build AppImage, Debian and RPM packages
         run: pnpm tauri build --bundles appimage,deb,rpm -- --locked
       - name: Verify ABI and vendored TLS
