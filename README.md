@@ -1,5 +1,7 @@
 # Discord Tunnel
 
+[Histórico completo do projeto: mudanças, versões, testes e pendências](docs/historico-completo-do-projeto.md).
+
 ## Desenvolvimento atual (0.5.0 — prévia Linux)
 
 A versão publicada para Windows é a 0.4.1. A prévia 0.5.0 acrescenta suporte Linux x64/ARM64, descoberta de Discord nativo/Flatpak/Snap, Secret Service por D-Bus e TUN com helper Polkit em pacotes nativos. Builds usam glibc 2.35 e OpenSSL estático no Linux. AppImage permanece em Proxy leve. A validação real em múltiplas distros, voz e Go Live ainda está pendente. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
@@ -85,4 +87,4 @@ cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
 
 ## Como publicar uma nova versão no GitHub
 
-Atualize a versão em `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` e `src-tauri/tauri.conf.json`. Depois crie a tag correspondente (por exemplo, `v0.4.1`) e faça `git push origin v0.4.1`. O workflow em `.github/workflows/release.yml` executa os testes, compila os instaladores `.exe` e `.msi` no Windows e publica a Release.
+Atualize a versão em `package.json`, `src-tauri/Cargo.toml`, `src-tauri/Cargo.lock` e `src-tauri/tauri.conf.json`. Depois crie a tag correspondente (por exemplo, `v0.4.1`) e faça `git push origin v0.4.1`. O workflow em `.github/workflows/release.yml` executa os testes, compila os instaladores `.exe`/`.msi` Windows e os pacotes Linux x64/ARM64 e publica a Release com checksums e provenance. O pacote Arch tem um workflow próprio em `.github/workflows/arch-release.yml`; a prévia Linux publicada e a receita AUR estão descritas em `docs/linux.md`. A prévia 0.5.0 ainda não foi promovida a release final.
