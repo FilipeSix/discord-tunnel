@@ -48,6 +48,8 @@ A configuração gerada é enviada por stdin no Proxy. No TUN temporário Window
 
 A remoção/substituição limpa as entradas de memória que não estão mais referenciadas; os bytes da entrada removida são sobrescritos antes da liberação. Trata-se de não persistir o perfil pelo aplicativo, sem promessa de controlar swap, hibernação ou dumps do sistema operacional.
 
+Um perfil temporário pode coexistir com um perfil salvo de mesmo nome. A importação temporária não apaga o perfil persistente nem suas credenciais; uma regressão desse cenário é verificada no teste de importação/remoção.
+
 ## Empacotamento adicional
 
 ### tar.gz com install.sh

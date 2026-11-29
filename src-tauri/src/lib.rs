@@ -182,10 +182,10 @@ fn apply_wireguard_import(
         label.trim()
     };
     if current.wireguard_profiles.len() >= 20
-        && !current
-            .wireguard_profiles
-            .iter()
-            .any(|p| p.label == normalized_label)
+        && !current.wireguard_profiles.iter().any(|p| {
+            p.label == normalized_label
+                && session_secrets::is_session(&p.encrypted_conf) == session_only
+        })
     {
         return Err(
             "Limite de 20 perfis atingido. Remova um perfil antes de importar outro.".into(),
@@ -206,11 +206,9 @@ fn apply_wireguard_import(
         trimmed_label.to_string()
     });
     let label = updated.wireguard_label.clone().unwrap();
-    if let Some(profile) = updated
-        .wireguard_profiles
-        .iter_mut()
-        .find(|p| p.label == label)
-    {
+    if let Some(profile) = updated.wireguard_profiles.iter_mut().find(|p| {
+        p.label == label && session_secrets::is_session(&p.encrypted_conf) == session_only
+    }) {
         profile.encrypted_conf = protected;
         updated.selected_wireguard_profile_id = Some(profile.id.clone());
     } else {
@@ -1078,6 +1076,20 @@ mod tests {
         assert!(!json.contains("ram:") && !json.contains("AAAAAAAA"));
         cleanup_removed_keyring_profiles(&updated, &previous);
         assert!(session_secrets::unprotect(reference).is_err());
+
+        // A one-session import must not erase a saved profile with the same name.
+        let saved = AppSettings {
+            wireguard_profiles: vec![WireGuardProfile {
+                id: "saved".into(),
+                label: "temporary".into(),
+                encrypted_conf: "dpapi:protected-fixture".into(),
+            }],
+            ..AppSettings::default()
+        };
+        let temporary = apply_wireguard_import(&saved, raw, "temporary", true).unwrap();
+        assert_eq!(temporary.wireguard_profiles.len(), 2);
+        assert_eq!(temporary.wireguard_profiles[0], saved.wireguard_profiles[0]);
+        cleanup_removed_keyring_profiles(&temporary, &saved);
     }
 
     #[test]
