@@ -130,6 +130,24 @@ pub fn spawn(request: TunHelperRequest) -> Result<Session, String> {
         return Err(reason);
     }
     validate_tun_request(&request)?;
+    // Older installed helpers ignore new JSON fields. Check their protocol
+    // without sending any credentials, before elevation or request serialization.
+    let version = Command::new(HELPER)
+        .arg("--helper-protocol-version")
+        .env_clear()
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| {
+            "Atualize o pacote nativo: não foi possível conferir a versão do helper TUN."
+        })?;
+    if !version.status.success()
+        || String::from_utf8_lossy(&version.stdout).trim()
+            != crate::tun_protocol::LINUX_HELPER_PROTOCOL
+    {
+        return Err("Atualize o pacote nativo do Discord Tunnel: o helper TUN instalado pertence a uma versão anterior.".into());
+    }
     let mut data = serde_json::to_vec(&Envelope {
         gui_pid: std::process::id(),
         token: crate::tunnel::random_hex_token(16)?,
@@ -525,27 +543,44 @@ pub fn run() -> Result<(), String> {
             probe: Some(&env.request.probe),
         }),
     };
+    crate::singbox_config::apply_custom_discord_path(
+        &mut config,
+        env.request.custom_discord_path.as_deref(),
+    );
     config["log"]["level"] = serde_json::json!("warn");
     // Split tunneling is scoped to the invoking desktop user, including its
     // Flatpak/Snap processes; another logged-in user's Discord is unaffected.
     config["inbounds"][0]["include_uid"] = serde_json::json!([uid]);
-    crate::private_fs::write_private(
-        &rt.config,
-        serde_json::to_vec(&config).map_err(|_| "Configuração inválida.")?,
-    )
-    .map_err(|_| "Falha ao gravar configuração privada.")?;
-    // Check errors are deliberately not forwarded: some versions quote config fields.
-    let status = Command::new(&sidecar)
+    let config_bytes = serde_json::to_vec(&config).map_err(|_| "Configuração inválida.")?;
+    let config_input = if env.request.session_only {
+        Path::new("stdin")
+    } else {
+        crate::private_fs::write_private(&rt.config, &config_bytes)
+            .map_err(|_| "Falha ao gravar configuração privada.")?;
+        &rt.config
+    };
+    let mut check = Command::new(&sidecar)
         .args(["check", "-c"])
-        .arg(&rt.config)
+        .arg(config_input)
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
-        .stdin(Stdio::null())
+        .stdin(if env.request.session_only {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
+        .spawn()
         .map_err(|_| "Falha na validação TUN.")?;
-    if !status.success() {
+    if env.request.session_only {
+        crate::engine_config::feed(&mut check, &config_bytes)?;
+    }
+    if !check
+        .wait()
+        .map_err(|_| "Falha na validação TUN.")?
+        .success()
+    {
         return Err("Configuração TUN rejeitada pelo sing-box.".into());
     }
     if STOP.load(Ordering::Relaxed) {
@@ -565,16 +600,23 @@ pub fn run() -> Result<(), String> {
     routing.armed = true;
     let mut child = Command::new(&sidecar)
         .args(["run", "-c"])
-        .arg(&rt.config)
+        .arg(config_input)
         .current_dir("/run/discord-tunnel")
         .env_clear()
         .env("PATH", "/usr/sbin:/usr/bin:/sbin:/bin")
         .creation_flags(0)
-        .stdin(Stdio::null())
+        .stdin(if env.request.session_only {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|_| "Falha ao iniciar TUN.")?;
+    if env.request.session_only {
+        crate::engine_config::feed(&mut child, &config_bytes)?;
+    }
     let output = child
         .stderr
         .take()
@@ -758,7 +800,9 @@ mod tests {
         // Exercise the installed helper's stdin control channel and GUI pidfd.
         // Polkit authorization itself remains a desktop acceptance test.
         use std::os::unix::process::CommandExt;
-        for gui_crash in [false, true] {
+        for (gui_crash, session_only) in
+            [(false, false), (true, false), (false, true), (true, true)]
+        {
             let mut gui = Command::new("/usr/bin/sleep")
                 .arg("60")
                 .uid(1001)
@@ -782,6 +826,8 @@ mod tests {
                 gui_pid: gui.id(),
                 token: "0123456789abcdef0123456789abcdef".into(),
                 request: TunHelperRequest {
+                    custom_discord_path: None,
+                    session_only,
                     endpoint: TunEndpointPayload::WireGuard { wg: wg.clone() },
                     resolved_peer_ip: "1.1.1.1".into(),
                     probe: probe.clone(),
@@ -802,13 +848,20 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(50));
             }
             assert!(ready, "Installed helper did not start");
-            let stored = fs::read_to_string(&config).unwrap();
-            let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
-            assert_eq!(
-                parsed["inbounds"][0]["include_uid"],
-                serde_json::json!([1001])
-            );
-            assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
+            if session_only {
+                assert!(
+                    !config.exists(),
+                    "Session-only config must never be written to disk"
+                );
+            } else {
+                let stored = fs::read_to_string(&config).unwrap();
+                let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+                assert_eq!(
+                    parsed["inbounds"][0]["include_uid"],
+                    serde_json::json!([1001])
+                );
+                assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
+            }
             let cmdline = fs::read(format!("/proc/{}/cmdline", helper.id())).unwrap();
             assert!(!String::from_utf8_lossy(&cmdline).contains(&envelope.token));
             assert!(!String::from_utf8_lossy(&cmdline).contains(&probe.password));

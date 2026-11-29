@@ -1,11 +1,12 @@
 export type TunnelMode = 'quick' | 'wireGuard';
 export type TransportMode = 'proxy' | 'tun';
 
-export interface WireGuardProfile { id: string; label: string }
+export interface WireGuardProfile { id: string; label: string; sessionOnly?: boolean }
 export interface ProfileTestResult { profileId: string; latencyMs: number | null; country: string | null; error: string | null }
 export interface HealthSnapshot { status: 'idle' | 'healthy' | 'degraded'; message: string; checkedAt: number | null; consecutiveFailures: number }
 
 export interface AppSettings {
+  customDiscordPath?: string | null;
   platform?: 'windows' | 'linux';
   tunAvailable?: boolean;
   tunUnavailableReason?: string | null;

@@ -125,7 +125,7 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
     let cfg_path = runtime_dir.join(format!("config-tun-{pid}.json"));
     let log_path = runtime_dir.join("singbox-tun.log");
 
-    let cfg_json = match &req.endpoint {
+    let mut cfg_json = match &req.endpoint {
         TunEndpointPayload::OpenVpn { ovpn } => build_singbox_config(SingboxMode::OpenVpnTun {
             ovpn,
             resolved_peer_ip: &req.resolved_peer_ip,
@@ -138,9 +138,16 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
         }),
     };
 
+    crate::singbox_config::apply_custom_discord_path(
+        &mut cfg_json,
+        req.custom_discord_path.as_deref(),
+    );
     let cfg_text = serde_json::to_string_pretty(&cfg_json)
         .map_err(|e| format!("Falha ao serializar config TUN: {e}"))?;
-    std::fs::write(&cfg_path, cfg_text).map_err(|e| format!("Falha ao gravar config TUN: {e}"))?;
+    if !req.session_only {
+        std::fs::write(&cfg_path, &cfg_text)
+            .map_err(|e| format!("Falha ao gravar config TUN: {e}"))?;
+    }
 
     struct FileGuard(PathBuf);
     impl Drop for FileGuard {
@@ -151,16 +158,28 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
     let _cfg_guard = FileGuard(cfg_path.clone());
 
     let job = KillOnCloseJob::new().map_err(|e| format!("Falha ao criar Job Object TUN: {e}"))?;
-    let stderr_stdio = File::create(&log_path)
-        .map(Stdio::from)
-        .unwrap_or_else(|_| Stdio::null());
+    let stderr_stdio = if req.session_only {
+        Stdio::null()
+    } else {
+        File::create(&log_path)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null())
+    };
 
     let mut child = Command::new(&singbox)
         .args(["run", "-c"])
-        .arg(&cfg_path)
+        .arg(if req.session_only {
+            std::path::Path::new("stdin")
+        } else {
+            &cfg_path
+        })
         .current_dir(&binaries_dir)
         .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::null())
+        .stdin(if req.session_only {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::null())
         .stderr(stderr_stdio)
         .spawn()
@@ -172,6 +191,9 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
         return Err(format!("Falha ao vincular sing-box TUN ao Job Object: {e}"));
     }
 
+    if req.session_only {
+        crate::engine_config::feed(&mut child, cfg_text.as_bytes())?;
+    }
     let gui_handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, 0, args.gui_pid) };
     let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
 
@@ -251,6 +273,8 @@ mod tests {
     #[test]
     fn validates_tun_request_rejecting_private_peer_ip() {
         let req = TunHelperRequest {
+            custom_discord_path: None,
+            session_only: false,
             endpoint: TunEndpointPayload::WireGuard {
                 wg: WireGuardConfig {
                     private_key: "k=".to_string(),

@@ -20,6 +20,7 @@ interface StatusPanelProps {
   ) => void;
   onTransportChange: (transport: TransportMode) => void;
   onRestartDiscord: () => void;
+  onChooseDiscord: (reset?: boolean) => void;
   health?: HealthSnapshot | null;
 }
 
@@ -32,6 +33,7 @@ export function StatusPanel({
   onSettingToggle,
   onTransportChange,
   onRestartDiscord,
+  onChooseDiscord,
   health,
 }: StatusPanelProps) {
   const isLinux = settings.platform === 'linux';
@@ -179,6 +181,14 @@ export function StatusPanel({
     <details className="panel preferences-panel">
       <summary className="panel-header"><span><SlidersHorizontal size={14} aria-hidden="true" /> Preferências</span><ChevronDown className="disclosure-chevron" size={14} aria-hidden="true" /></summary>
       <div className="checkbox-group">
+        <div className="field">
+          <span className="row-label">Executável do Discord</span>
+          <small className="text-muted executable-path">{settings.customDiscordPath ?? 'Detecção automática'}</small>
+          <div className="profile-actions">
+            <button type="button" className="btn-secondary" disabled={busy || state.status === 'connected'} onClick={() => onChooseDiscord(false)}>Escolher executável</button>
+            {settings.customDiscordPath && <button type="button" className="btn-secondary" disabled={busy || state.status === 'connected'} onClick={() => onChooseDiscord(true)}>Usar detecção automática</button>}
+          </div>
+        </div>
         <label className="checkbox-row">
           <input
             type="checkbox"

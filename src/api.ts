@@ -14,8 +14,8 @@ export interface TunnelApi {
   getState: () => Promise<TunnelState>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
-  importWireguardConf: (raw: string, label: string) => Promise<AppSettings>;
-  pickAndImportWireguardFile: () => Promise<AppSettings | null>;
+  importWireguardConf: (raw: string, label: string, sessionOnly?: boolean) => Promise<AppSettings>;
+  pickAndImportWireguardFile: (sessionOnly?: boolean) => Promise<AppSettings | null>;
   connect: (rotateServer?: boolean, preferredHostname?: string) => Promise<TunnelState>;
   disconnect: () => Promise<TunnelState>;
   switchCountry: (country: string) => Promise<TunnelState>;
@@ -23,6 +23,7 @@ export interface TunnelApi {
   getLogs: () => Promise<string[]>;
   detectDiscord: () => Promise<DiscordInstallation[]>;
   restartDiscordNow: () => Promise<void>;
+  pickDiscordExecutable: (reset?: boolean) => Promise<AppSettings | null>;
   onStateChanged: (cb: (state: TunnelState) => void) => Promise<UnlistenFn>;
   onWarning: (cb: (message: string) => void) => Promise<UnlistenFn>;
   getHealth: () => Promise<HealthSnapshot>;
@@ -47,10 +48,10 @@ export const tauriApi: TunnelApi = {
         autoConnectOnStart: settings.autoConnectOnStart,
       },
     }),
-  importWireguardConf: (raw, label) =>
-    invoke<AppSettings>('import_wireguard_conf', { raw, label }),
-  pickAndImportWireguardFile: () =>
-    invoke<AppSettings | null>('pick_and_import_wireguard_file'),
+  importWireguardConf: (raw, label, sessionOnly = false) =>
+    invoke<AppSettings>('import_wireguard_conf', { raw, label, sessionOnly }),
+  pickAndImportWireguardFile: (sessionOnly = false) =>
+    invoke<AppSettings | null>('pick_and_import_wireguard_file', { sessionOnly }),
   connect: (rotateServer = false, preferredHostname) =>
     invoke<TunnelState>('connect', {
       rotateServer,
@@ -63,6 +64,7 @@ export const tauriApi: TunnelApi = {
   getLogs: () => invoke<string[]>('get_logs'),
   detectDiscord: () => invoke<DiscordInstallation[]>('detect_discord'),
   restartDiscordNow: () => invoke<void>('restart_discord_now'),
+  pickDiscordExecutable: (reset = false) => invoke<AppSettings | null>('pick_discord_executable', { reset }),
   onStateChanged: (cb) =>
     listen<TunnelState>('tunnel-state-changed', (event) => cb(event.payload)),
   onWarning: (cb) => listen<string>('app-warning', (event) => cb(event.payload)),

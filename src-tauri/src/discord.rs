@@ -184,6 +184,16 @@ where
     )
 }
 
+pub fn manual_installation(path: &Path) -> Result<DiscordInstallation, String> {
+    let path = crate::manual_discord::validate(path)?;
+    Ok(DiscordInstallation {
+        channel: "Discord manual".into(),
+        exe_name: path.file_name().unwrap().to_string_lossy().into_owned(),
+        running: is_exe_running(&path),
+        exe_path: path,
+    })
+}
+
 pub fn restart_discord(exe_path: &Path, socks_port: Option<u16>) -> Result<(), String> {
     if !exe_path.is_file() {
         return Err(format!(

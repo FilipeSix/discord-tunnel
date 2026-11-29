@@ -81,6 +81,7 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
     getLogs: vi.fn(async () => ['INFO sing-box started', 'INFO tunnel established']),
     detectDiscord: vi.fn(async () => installs),
     restartDiscordNow: vi.fn(async () => {}),
+    pickDiscordExecutable: vi.fn(async () => null),
     onStateChanged: vi.fn(async () => () => {}),
     onWarning: vi.fn(async () => () => {}),
     getHealth: vi.fn(async () => ({ status: 'healthy' as const, message: 'Túnel verificado.', checkedAt: null, consecutiveFailures: 0 })),
@@ -92,6 +93,23 @@ function makeMockApi(overrides: Partial<TunnelApi> = {}): TunnelApi {
 }
 
 describe('Discord Tunnel App', () => {
+  it('lets the user explicitly import a session-only profile', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+    await screen.findByRole('button', { name: /Perfis WireGuard/i });
+    fireEvent.click(screen.getByRole('button', { name: /Perfis WireGuard/i }));
+    fireEvent.click(screen.getByRole('checkbox', { name: /Usar somente nesta sessão/i }));
+    fireEvent.click(screen.getByRole('button', { name: /Escolher arquivo .conf/i }));
+    await waitFor(() => expect(api.pickAndImportWireguardFile).toHaveBeenCalledWith(true));
+  });
+
+  it('chooses a native Discord executable through the backend picker', async () => {
+    const api = makeMockApi();
+    render(<App api={api} />);
+    const choose = await screen.findByRole('button', { name: /Escolher executável/i });
+    fireEvent.click(choose);
+    await waitFor(() => expect(api.pickDiscordExecutable).toHaveBeenCalledWith(false));
+  });
   it('uses Linux session labels and disables the unavailable TUN transport', async () => {
     const api = makeMockApi();
     const defaults = await api.getSettings();
@@ -309,7 +327,7 @@ describe('Discord Tunnel App', () => {
     fireEvent.click(screen.getByRole('button', { name: /Salvar configuração/i }));
 
     await waitFor(() => {
-      expect(api.importWireguardConf).toHaveBeenCalledWith(confText, 'proton-wireguard.conf');
+      expect(api.importWireguardConf).toHaveBeenCalledWith(confText, 'proton-wireguard.conf', false);
       expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     });
   });

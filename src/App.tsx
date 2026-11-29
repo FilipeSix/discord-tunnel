@@ -273,11 +273,11 @@ export default function App({ api = tauriApi }: AppProps) {
     }
   }
 
-  async function handlePickWireguardFile() {
+  async function handlePickWireguardFile(sessionOnly = false) {
     setWgModalError(null);
     try {
       await saveQueue.current;
-      const saved = await api.pickAndImportWireguardFile();
+      const saved = await api.pickAndImportWireguardFile(sessionOnly);
       if (!saved) return;
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
@@ -287,11 +287,11 @@ export default function App({ api = tauriApi }: AppProps) {
     }
   }
 
-  async function handleImportWireguardText(raw: string, label: string) {
+  async function handleImportWireguardText(raw: string, label: string, sessionOnly = false) {
     setWgModalError(null);
     try {
       await saveQueue.current;
-      const saved = await api.importWireguardConf(raw, label);
+      const saved = await api.importWireguardConf(raw, label, sessionOnly);
       applySettings(saved);
       if (tunnelState.status === 'error') setTunnelState({ status: 'disconnected' });
       setWgModalOpen(false);
@@ -299,6 +299,16 @@ export default function App({ api = tauriApi }: AppProps) {
       setWgModalError(String(err));
       throw err;
     }
+  }
+
+  async function handleChooseDiscord(reset = false) {
+    try {
+      await saveQueue.current;
+      const saved = await api.pickDiscordExecutable(reset);
+      if (!saved) return;
+      applySettings(saved);
+      setInstallations(await api.detectDiscord());
+    } catch (err) { setNotice(String(err)); }
   }
 
   async function handleRestartDiscord() {
@@ -400,6 +410,7 @@ export default function App({ api = tauriApi }: AppProps) {
         onTransportChange={handleTransportChange}
         onRestartDiscord={() => void handleRestartDiscord()}
         health={health}
+        onChooseDiscord={(reset) => void handleChooseDiscord(reset)}
       />
 
       <footer className="footer-actions footer-3">

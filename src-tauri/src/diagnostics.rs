@@ -31,12 +31,18 @@ pub fn sanitize_logs(lines: Vec<String>) -> Vec<String> {
             let secret = [
                 "privatekey",
                 "private_key",
+                "private key",
                 "presharedkey",
                 "pre_shared_key",
+                "preshared key",
+                "pre-shared key",
+                "client_key",
                 "password",
                 "authorization",
                 "--token",
                 "dpapi:",
+                "secret-service:",
+                "ram:",
                 "socks5h://",
                 "socks5://",
             ]

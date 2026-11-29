@@ -7,8 +7,8 @@ interface WireGuardModalProps {
   open: boolean;
   error: string | null;
   onClose: () => void;
-  onPickFile: () => Promise<void>;
-  onImportText: (raw: string, label: string) => Promise<void>;
+  onPickFile: (sessionOnly?: boolean) => Promise<void>;
+  onImportText: (raw: string, label: string, sessionOnly?: boolean) => Promise<void>;
   profiles: WireGuardProfile[];
   selectedProfileId: string | null;
   onSelectProfile: (id: string, remove?: boolean) => Promise<void>;
@@ -29,13 +29,14 @@ export function WireGuardModal({
   onCancelTest,
 }: WireGuardModalProps) {
   const [pasted, setPasted] = useState('');
+  const [sessionOnly, setSessionOnly] = useState(false);
   const [saving, setSaving] = useState(false);
   const [label, setLabel] = useState('proton-wireguard.conf');
   const [testing, setTesting] = useState<string | null>(null);
   const [results, setResults] = useState<Record<string, ProfileTestResult>>({});
   const testRun = useRef(0);
   const modalRef = useModalFocus(open, onClose, saving || !!testing);
-  useEffect(() => { if (open) setResults({}); }, [open]);
+  useEffect(() => { if (open) setResults({}); else setPasted(''); }, [open]);
 
   if (!open) return null;
 
@@ -43,7 +44,7 @@ export function WireGuardModal({
     if (!pasted.trim()) return;
     setSaving(true);
     try {
-      await onImportText(pasted, label.trim() || 'wireguard.conf');
+      await onImportText(pasted, label.trim() || 'wireguard.conf', sessionOnly);
       setPasted('');
     } catch {
       // Keep the pasted configuration available for correction when validation fails.
@@ -89,7 +90,7 @@ export function WireGuardModal({
         {profiles.length > 0 && <section className="profile-list" aria-label="Perfis WireGuard salvos">
           <p className="text-muted">Teste cada perfil por um túnel separado, sem reiniciar o Discord. O teste confirma acesso HTTPS e saída fora do Brasil; não mede upload.</p>
           {profiles.map((profile) => <div className="profile-item" key={profile.id}>
-            <strong>{profile.label}{selectedProfileId === profile.id ? ' · selecionado' : ''}</strong>
+            <strong>{profile.label}{profile.sessionOnly ? ' · nesta sessão' : ''}{selectedProfileId === profile.id ? ' · selecionado' : ''}</strong>
             <div className="profile-actions">
               <button type="button" className="btn-secondary" disabled={saving || !!testing} onClick={() => void chooseProfile(profile.id)}>Usar</button>
               <button type="button" className="btn-secondary" disabled={saving || !!testing} onClick={() => void testProfile(profile.id)}>{testing === profile.id ? 'Testando...' : 'Testar'}</button>
@@ -108,10 +109,15 @@ export function WireGuardModal({
           <li>Importe o arquivo <code>.conf</code> baixado abaixo:</li>
         </ol></details>
 
+        <label className="checkbox-row">
+          <input type="checkbox" checked={sessionOnly} disabled={saving || !!testing} onChange={(e) => setSessionOnly(e.target.checked)} />
+          <span className="preference-copy"><strong>Usar somente nesta sessão</strong><small>Não guardar o perfil no chaveiro. Será necessário importar novamente ao fechar o app.</small></span>
+        </label>
+
         <button
           type="button"
           className="btn-primary full-width"
-          onClick={onPickFile}
+          onClick={async () => { setSaving(true); try { await onPickFile(sessionOnly); } finally { setSaving(false); } }}
           disabled={saving || !!testing}
         >
           <FileUp size={15} />
@@ -144,7 +150,7 @@ export function WireGuardModal({
             disabled={saving || !!testing || !pasted.trim()}
             onClick={handlePasteSubmit}
           >
-            Salvar configuração
+            {sessionOnly ? 'Usar nesta sessão' : 'Salvar configuração'}
           </button>
         </div>
       </div>
