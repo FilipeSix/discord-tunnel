@@ -15,6 +15,26 @@ pub enum TransportMode {
     Tun,
 }
 
+pub fn validate_transport(transport: TransportMode) -> Result<(), String> {
+    if transport == TransportMode::Tun {
+        if let Some(reason) = tun_unavailable_reason() {
+            return Err(reason);
+        }
+    }
+    Ok(())
+}
+
+pub fn tun_unavailable_reason() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        crate::tun_helper::unavailable_reason()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn default_true() -> bool {
     true
 }
@@ -74,19 +94,63 @@ pub fn load_settings(path: &Path) -> AppSettings {
 }
 
 pub fn save_settings(path: &Path, settings: &AppSettings) -> std::io::Result<()> {
+    let opaque =
+        |s: &str| s.is_empty() || s.starts_with("dpapi:") || s.starts_with("secret-service:");
+    if settings
+        .wireguard_conf_raw
+        .as_deref()
+        .is_some_and(|s| !opaque(s))
+        || settings
+            .wireguard_profiles
+            .iter()
+            .any(|p| !opaque(&p.encrypted_conf))
+    {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "Um perfil deve ser protegido pelo chaveiro antes de salvar.",
+        ));
+    }
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        crate::private_fs::create_private_dir(parent)?;
     }
     let tmp = path.with_extension("json.tmp");
     let serialized = serde_json::to_string_pretty(settings)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-    std::fs::write(&tmp, serialized)?;
+    crate::private_fs::write_private(&tmp, serialized)?;
     std::fs::rename(&tmp, path)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn refuses_to_persist_an_unprotected_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("settings.json");
+        let mut settings = AppSettings {
+            wireguard_conf_raw: Some("[Interface]\nPrivateKey=plaintext".into()),
+            ..AppSettings::default()
+        };
+        assert!(save_settings(&path, &settings).is_err());
+        assert!(!path.exists());
+        settings.wireguard_conf_raw = None;
+        settings.wireguard_profiles.push(WireGuardProfile {
+            id: "test".into(),
+            label: "test".into(),
+            encrypted_conf: "plaintext".into(),
+        });
+        assert!(save_settings(&path, &settings).is_err());
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn transport_capabilities_are_enforced_in_the_backend() {
+        assert!(validate_transport(TransportMode::Proxy).is_ok());
+        assert_eq!(
+            validate_transport(TransportMode::Tun).is_ok(),
+            tun_unavailable_reason().is_none()
+        );
+    }
 
     #[test]
     fn returns_defaults_when_file_missing_or_corrupt_and_roundtrips_saved_settings() {
@@ -107,7 +171,7 @@ mod tests {
             transport: TransportMode::Tun,
             country: "US".to_string(),
             auto_restart_discord: false,
-            wireguard_conf_raw: Some("[Interface]\nPrivateKey=x=".to_string()),
+            wireguard_conf_raw: Some("dpapi:encrypted-test-fixture".to_string()),
             wireguard_label: Some("us-free-01.conf".to_string()),
             auto_reconnect: false,
             start_with_windows: true,

@@ -4,6 +4,7 @@ use serde_json::{json, Value};
 use crate::vpngate::OpenVpnConfig;
 use crate::wireguard::WireGuardConfig;
 
+#[cfg(not(target_os = "linux"))]
 pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "Discord.exe",
     "discord.exe",
@@ -15,7 +16,18 @@ pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "discordsystemhelper.exe",
 ];
 
+#[cfg(not(target_os = "linux"))]
 pub const DISCORD_UPDATE_PATH_REGEX: &str = r"(?i)\\Discord(PTB|Canary)?\\Update\.exe$";
+#[cfg(target_os = "linux")]
+pub const DISCORD_PROCESS_NAMES: &[&str] = &[
+    "Discord",
+    "DiscordPTB",
+    "DiscordCanary",
+    "vesktop",
+    "Vesktop",
+];
+#[cfg(target_os = "linux")]
+pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?/|^/snap/discord/|^/app/discord/|/[Vv]esktop/|^/nix/store/[^/]+-([Dd]iscord|[Vv]esktop)[^/]*/";
 
 pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
     "discord.com",
@@ -182,6 +194,16 @@ fn build_tun_config(
             peer_cidr(resolved_peer_ip)
         ]
     })];
+    #[cfg(target_os = "linux")]
+    {
+        // Dedicated indices avoid sing-tun removing another VPN's default
+        // policy range during shutdown. The root helper checks for collisions.
+        inbounds[0]["iproute2_table_index"] = json!(20235);
+        inbounds[0]["iproute2_rule_index"] = json!(30235);
+        // Keep the desktop's systemd-resolved configuration intact. DNS packets
+        // that reach this TUN are still handled by the explicit hijack-dns rule.
+        inbounds[0]["dns_mode"] = json!("disabled");
+    }
 
     let mut dns_rules = vec![
         json!({
@@ -462,9 +484,10 @@ mod tests {
 
     #[test]
     fn generated_configs_pass_real_singbox_check_binary() {
-        let singbox = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("binaries")
-            .join("sing-box-x86_64-pc-windows-msvc.exe");
+        let singbox = crate::tunnel::find_singbox_binary(
+            &PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("binaries"),
+        )
+        .unwrap();
         assert!(
             singbox.exists(),
             "sing-box binary missing at {}",

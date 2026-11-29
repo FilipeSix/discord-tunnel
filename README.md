@@ -1,6 +1,12 @@
 # Discord Tunnel
 
-## Estado atual (0.4.1)
+## Desenvolvimento atual (0.5.0 — prévia Linux)
+
+A versão publicada para Windows é a 0.4.1. A prévia 0.5.0 acrescenta suporte Linux x64/ARM64, descoberta de Discord nativo/Flatpak/Snap, Secret Service por D-Bus e TUN com helper Polkit em pacotes nativos. Builds usam glibc 2.35 e OpenSSL estático no Linux. AppImage permanece em Proxy leve. A validação real em múltiplas distros, voz e Go Live ainda está pendente. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
+
+Para Arch e derivados x86_64, já há [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst), instalável com `sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst`. Depois, abra `discord-tunnel` como usuário comum.
+
+## Recursos da base 0.4.1
 
 - Interface atualizada em React 19 e Lucide, com tema grafite, preferências recolhíveis e um novo ícone em múltiplas resoluções.
 

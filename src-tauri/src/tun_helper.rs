@@ -1,7 +1,6 @@
-use serde::{Deserialize, Serialize};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::net::{IpAddr, TcpStream};
+use std::net::TcpStream;
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -13,27 +12,11 @@ use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
 const PROCESS_SYNCHRONIZE: u32 = 0x0010_0000;
 
 use crate::job_object::KillOnCloseJob;
-use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
+use crate::singbox_config::{build_singbox_config, SingboxMode};
+pub use crate::tun_protocol::{TunEndpointPayload, TunHelperRequest};
 use crate::tunnel::find_singbox_binary;
-use crate::vpngate::{is_public_unicast_ip, validate_openvpn_config, OpenVpnConfig};
-use crate::wireguard::WireGuardConfig;
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "camelCase")]
-pub enum TunEndpointPayload {
-    OpenVpn { ovpn: OpenVpnConfig },
-    WireGuard { wg: WireGuardConfig },
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct TunHelperRequest {
-    pub endpoint: TunEndpointPayload,
-    pub resolved_peer_ip: String,
-    pub probe: ProbeConfig,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TunHelperArgs {
@@ -76,33 +59,7 @@ pub fn parse_tun_helper_args(args: &[String]) -> Option<TunHelperArgs> {
     })
 }
 
-pub fn validate_tun_request(req: &TunHelperRequest) -> Result<(), String> {
-    let peer_ip: IpAddr = req
-        .resolved_peer_ip
-        .parse()
-        .map_err(|_| "IP do servidor TUN inválido.".to_string())?;
-    if !is_public_unicast_ip(peer_ip) {
-        return Err("IP do servidor TUN deve ser público.".to_string());
-    }
-    if req.probe.port < 1024 || req.probe.password.len() < 16 {
-        return Err("Configuração de sonda TUN inválida.".to_string());
-    }
-    match &req.endpoint {
-        TunEndpointPayload::OpenVpn { ovpn } => {
-            validate_openvpn_config(ovpn).map_err(|e| e.to_string())
-        }
-        TunEndpointPayload::WireGuard { wg } => {
-            if wg.private_key.is_empty()
-                || wg.public_key.is_empty()
-                || wg.addresses.is_empty()
-                || wg.endpoint_port == 0
-            {
-                return Err("Configuração WireGuard TUN inválida.".to_string());
-            }
-            Ok(())
-        }
-    }
-}
+pub use crate::tun_protocol::validate_tun_request;
 
 pub fn elevated_runtime_dir() -> PathBuf {
     let base = std::env::var("ProgramData")
@@ -253,6 +210,8 @@ pub fn run_elevated_tun_helper(args: TunHelperArgs) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::singbox_config::ProbeConfig;
+    use crate::wireguard::WireGuardConfig;
 
     #[test]
     fn parses_tun_helper_args_and_rejects_short_token() {

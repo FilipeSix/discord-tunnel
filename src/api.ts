@@ -10,6 +10,7 @@ import type {
 } from './types';
 
 export interface TunnelApi {
+  frontendReady?: () => Promise<void>;
   getState: () => Promise<TunnelState>;
   getSettings: () => Promise<AppSettings>;
   saveSettings: (settings: AppSettings) => Promise<AppSettings>;
@@ -31,6 +32,7 @@ export interface TunnelApi {
 }
 
 export const tauriApi: TunnelApi = {
+  frontendReady: () => invoke<void>('frontend_ready'),
   getState: () => invoke<TunnelState>('get_state'),
   getSettings: () => invoke<AppSettings>('get_settings'),
   saveSettings: (settings) =>

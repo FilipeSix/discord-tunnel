@@ -1,0 +1,121 @@
+name: Publish Linux preview
+
+on:
+  push:
+    branches: [feat/linux-native-proxy]
+    paths: [.github/workflows/publish-linux-preview.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  publish-linux-preview:
+    if: github.repository == 'FilipeSix/discord-tunnel' && github.ref == 'refs/heads/feat/linux-native-proxy'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: FilipeSix/discord-tunnel
+      SOURCE_RUN: '46253286422'
+      SOURCE_SHA: f456b8140381e3a524922e59d002e55abe45a9e0
+      TAG: v0.5.0-linux-preview.1
+    steps:
+      # No checkout or execution of application code in this privileged job.
+      - name: Verify the approved build and immutable artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" > source-run.json
+          jq -e --arg sha "$SOURCE_SHA" --arg repo "$GH_REPO" '.status == "completed" and .conclusion == "success" and .head_sha == $sha and .head_repository.full_name == $repo' source-run.json
+          for entry in \
+            '15307082164 sha256:30d823a3bf0e09c113282a41faa0fad30e4a7556a80a34ba4ee5b550858f80b4' \
+            '15307092009 sha256:aa5ba6f20c45f229481f7a28a9daec0dc00039e40848a85c682538a2ca71697f'; do
+            read -r artifact digest <<< "$entry"
+            gh api "repos/$GH_REPO/actions/artifacts/$artifact" > artifact.json
+            jq -e --arg sha "$SOURCE_SHA" --arg digest "$digest" '.expired == false and .workflow_run.head_sha == $sha and .digest == $digest' artifact.json
+          done
+      - name: Download only the verified Linux build
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          repository: FilipeSix/discord-tunnel
+          run-id: 46253286422
+          github-token: ${{ github.token }}
+          pattern: linux-*-preview
+          merge-multiple: true
+          path: incoming
+      - name: Verify package checksums and prepare download names
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd incoming && sha256sum --check SHA256SUMS-x64.txt && sha256sum --check SHA256SUMS-arm64.txt)
+          mkdir release-files
+          cp -- 'incoming/Discord Tunnel_0.5.0_amd64.AppImage' 'release-files/discord-tunnel-0.5.0-linux-x86_64.AppImage'
+          cp -- 'incoming/Discord Tunnel_0.5.0_aarch64.AppImage' 'release-files/discord-tunnel-0.5.0-linux-aarch64.AppImage'
+          cp -- 'incoming/Discord Tunnel_0.5.0_amd64.deb' 'release-files/discord-tunnel_0.5.0_amd64.deb'
+          cp -- 'incoming/Discord Tunnel_0.5.0_arm64.deb' 'release-files/discord-tunnel_0.5.0_arm64.deb'
+          cp -- 'incoming/Discord Tunnel-0.5.0-1.x86_64.rpm' 'release-files/discord-tunnel-0.5.0-1.x86_64.rpm'
+          cp -- 'incoming/Discord Tunnel-0.5.0-1.aarch64.rpm' 'release-files/discord-tunnel-0.5.0-1.aarch64.rpm'
+          (cd release-files && sha256sum -- *.AppImage *.deb *.rpm > SHA256SUMS.txt && sha256sum --check SHA256SUMS.txt)
+      - name: Attest verified release packaging provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: release-files/*
+      - name: Publish downloadable Linux preview
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > release-notes.md <<'NOTES'
+          ## Linux x86_64 e ARM64 — prévia 0.5.0
+
+          Pacotes já compilados e aprovados no CI, publicados para teste. Não é uma certificação de compatibilidade com todas as distros.
+
+          ### Qual arquivo baixar
+          - **Arch, Manjaro, EndeavourOS, CachyOS e outros desktops:** AppImage `x86_64` na maioria dos PCs; `aarch64` somente para máquinas ARM64.
+          - **Ubuntu, Debian, Mint e Pop!_OS:** `.deb` `amd64` ou `arm64`.
+          - **Fedora, Nobara e openSUSE:** `.rpm` `x86_64` ou `aarch64`.
+          - `SHA256SUMS.txt` contém os hashes dos seis pacotes com seus nomes publicados.
+
+          ### Usar o AppImage no Arch
+          ```bash
+          chmod +x discord-tunnel-0.5.0-linux-x86_64.AppImage
+          APPIMAGE_EXTRACT_AND_RUN=1 ./discord-tunnel-0.5.0-linux-x86_64.AppImage
+          ```
+          O AppImage oferece **Proxy leve**. Para **TUN Completo**, use uma instalação nativa com o helper Polkit; AppImage não eleva binários de sua montagem FUSE. O template AUR está no repositório e ainda não foi publicado no AUR.
+
+          ### Implementado
+          - VPNGate/OpenVPN e perfis WireGuard; seleção de servidor, histórico e diagnóstico.
+          - Secret Service nativo por D-Bus; ative/desbloqueie um chaveiro compatível para guardar perfis WireGuard.
+          - Descoberta de Discord nativo, Flatpak, Snap e Vesktop.
+          - TUN Linux com helper protegido por root, autorização Polkit e configuração por pipe.
+          - Build Ubuntu 22.04/glibc 2.35, OpenSSL estático, suporte a `--software-render` e fallback de bandeja.
+
+          ### Validação e limites
+          19 testes React e 55 testes Rust por plataforma aprovados. TLS VPNGate real, TUN em rede isolada, limpeza de rotas, hashes/permissões de pacotes e abertura da interface AppImage em Xvfb aprovados nas duas arquiteturas. Os instaladores Windows também passaram no CI, mas esta prévia publica somente os pacotes Linux; a release Windows 0.4.1 permanece disponível.
+
+          Ainda falta validar **voz e Go Live por pelo menos dez minutos**, Discord nativo/Flatpak, split tunneling e Wayland em desktops reais. Disponibilidade e velocidade dependem da conexão e dos servidores gratuitos. Requer glibc >= 2.35 e bibliotecas GTK/WebKit compatíveis.
+
+          Os pacotes são os mesmos bytes da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422), com nomes de download simplificados e checksums regenerados após a renomeação. Fonte: `f456b8140381e3a524922e59d002e55abe45a9e0`. Não houve recompilação; a attestation deste workflow registra a preparação/publicação dos artefatos verificados.
+          NOTES
+          # A released preview may have gained native Arch assets afterwards.
+          # Do not overwrite its manifest or remove those downloads on a retry.
+          if gh release view "$TAG" --json isDraft --jq '.isDraft' 2>/dev/null | grep -Fxq false; then
+            echo 'Preview already public; keeping its verified published assets.'
+            exit 0
+          fi
+          if gh api "repos/$GH_REPO/git/ref/tags/$TAG" > existing-tag.json 2>/dev/null; then
+            jq -e --arg sha "$SOURCE_SHA" '.object.type == "commit" and .object.sha == $sha' existing-tag.json
+          fi
+          if ! gh release view "$TAG" > /dev/null 2>&1; then
+            gh release create "$TAG" --target "$SOURCE_SHA" --draft --prerelease --latest=false --title 'Discord Tunnel 0.5.0 — Linux Preview' --notes-file release-notes.md
+          fi
+          gh release upload "$TAG" release-files/* --clobber
+          gh api "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "v0.5.0-linux-preview.1")' > uploaded-release.json
+          jq -e '.assets | length == 7' uploaded-release.json
+          gh release edit "$TAG" --draft=false --prerelease --latest=false --notes-file release-notes.md
+          gh release view "$TAG" --json url,isDraft,isPrerelease,assets --jq '{url,isDraft,isPrerelease,assets:[.assets[].name]}'

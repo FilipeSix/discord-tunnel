@@ -1,12 +1,22 @@
+#[cfg_attr(target_os = "linux", path = "linux/autostart.rs")]
 pub mod autostart;
 pub mod diagnostics;
+#[cfg_attr(target_os = "linux", path = "linux/discord.rs")]
 pub mod discord;
+#[cfg_attr(target_os = "linux", path = "linux/secrets.rs")]
 pub mod dpapi;
+#[cfg_attr(target_os = "linux", path = "linux/process.rs")]
 pub mod job_object;
+#[cfg(target_os = "linux")]
+#[path = "linux/bootstrap.rs"]
+pub mod linux_bootstrap;
+pub mod private_fs;
 pub mod quality;
 pub mod settings;
 pub mod singbox_config;
+#[cfg_attr(target_os = "linux", path = "linux/tun_helper.rs")]
 pub mod tun_helper;
+pub mod tun_protocol;
 pub mod tunnel;
 pub mod vpngate;
 pub mod wireguard;
@@ -37,10 +47,21 @@ use wireguard::parse_wireguard_conf;
 const STATE_EVENT: &str = "tunnel-state-changed";
 const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
 
+/// CI startup probe: only an explicit CLI invocation may exit after React boot.
+#[tauri::command]
+fn frontend_ready(app: AppHandle) {
+    if cfg!(target_os = "linux") && std::env::args().any(|a| a == "--smoke-test") {
+        app.exit(0);
+    }
+}
+
 /// Redacted settings DTO exposed to the WebView — never sends raw WireGuard PrivateKey into JS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PublicAppSettings {
+    pub platform: String,
+    pub tun_available: bool,
+    pub tun_unavailable_reason: Option<String>,
     pub mode: TunnelMode,
     pub transport: TransportMode,
     pub country: String,
@@ -64,6 +85,9 @@ pub struct PublicWireGuardProfile {
 impl From<&AppSettings> for PublicAppSettings {
     fn from(s: &AppSettings) -> Self {
         Self {
+            platform: std::env::consts::OS.into(),
+            tun_available: settings::tun_unavailable_reason().is_none(),
+            tun_unavailable_reason: settings::tun_unavailable_reason(),
             mode: s.mode,
             transport: s.transport,
             country: s.country.clone(),
@@ -113,6 +137,8 @@ pub struct AppState {
     pub discord_restart_lock: tokio::sync::Mutex<()>,
 }
 
+struct TrayAvailable(bool);
+
 pub fn normalize_country_code(raw: &str) -> Result<String, String> {
     let up = raw.trim().to_ascii_uppercase();
     if up == "AUTO" || (up.len() == 2 && up.bytes().all(|b| b.is_ascii_uppercase())) {
@@ -134,6 +160,21 @@ pub fn validate_and_apply_wireguard_import(
         return Err("O nome do perfil deve ter até 120 caracteres.".into());
     }
     parse_wireguard_conf(raw).map_err(|e| e.to_string())?;
+    let normalized_label = if label.trim().is_empty() {
+        "wireguard.conf"
+    } else {
+        label.trim()
+    };
+    if current.wireguard_profiles.len() >= 20
+        && !current
+            .wireguard_profiles
+            .iter()
+            .any(|p| p.label == normalized_label)
+    {
+        return Err(
+            "Limite de 20 perfis atingido. Remova um perfil antes de importar outro.".into(),
+        );
+    }
     let protected = protect_secret(raw)?;
     let mut updated = current.clone();
     updated.mode = TunnelMode::WireGuard;
@@ -244,7 +285,15 @@ fn resolve_app_data_dir(app: &AppHandle) -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
         return PathBuf::from(local).join("DiscordTunnel");
     }
-    PathBuf::from(r"C:\ProgramData\DiscordTunnel")
+    #[cfg(windows)]
+    {
+        return PathBuf::from(r"C:\ProgramData\DiscordTunnel");
+    }
+    #[cfg(not(windows))]
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir)
+        .join(".local/share/com.discordtunnel.desktop")
 }
 
 fn emit_state(app: &AppHandle, state: &TunnelState) {
@@ -256,7 +305,11 @@ fn restart_active_discords(socks_port: Option<u16>, error_if_missing: bool) -> R
     let targets = pick_targets_for_restart(&installs);
     if targets.is_empty() {
         if error_if_missing {
-            return Err("Nenhuma instalação do Discord encontrada em %LocalAppData%.".to_string());
+            return Err(if cfg!(target_os = "linux") {
+                "Nenhuma instalação do Discord encontrada. Abra o Discord uma vez e tente novamente (nativo, Flatpak ou Snap)."
+            } else {
+                "Nenhuma instalação do Discord encontrada em %LocalAppData%."
+            }.to_string());
         }
         return Ok(());
     }
@@ -293,6 +346,7 @@ fn save_settings(
     settings: SaveSettingsInput,
 ) -> Result<PublicAppSettings, String> {
     let country = normalize_country_code(&settings.country)?;
+    settings::validate_transport(settings.transport)?;
 
     let mut guard = state
         .settings
@@ -347,6 +401,8 @@ async fn import_wireguard_conf(
     let updated = validate_and_apply_wireguard_import(&guard, &raw, &label)?;
     persist_settings(&state.settings_path, &updated)
         .map_err(|e| format!("Falha ao salvar configuração WireGuard: {e}"))?;
+    #[cfg(target_os = "linux")]
+    cleanup_removed_keyring_profiles(&guard, &updated);
     *guard = updated.clone();
     Ok(PublicAppSettings::from(&updated))
 }
@@ -575,6 +631,8 @@ async fn select_wireguard_profile(
     }
     persist_settings(&state.settings_path, &next)
         .map_err(|e| format!("Falha ao salvar perfis: {e}"))?;
+    #[cfg(target_os = "linux")]
+    cleanup_removed_keyring_profiles(&guard, &next);
     *guard = next.clone();
     Ok(PublicAppSettings::from(&next))
 }
@@ -586,6 +644,19 @@ pub struct ProfileTestResult {
     pub latency_ms: Option<u64>,
     pub country: Option<String>,
     pub error: Option<String>,
+}
+
+#[cfg(target_os = "linux")]
+fn cleanup_removed_keyring_profiles(previous: &AppSettings, next: &AppSettings) {
+    for old in &previous.wireguard_profiles {
+        if !next
+            .wireguard_profiles
+            .iter()
+            .any(|p| p.encrypted_conf == old.encrypted_conf)
+        {
+            let _ = dpapi::delete_secret(&old.encrypted_conf);
+        }
+    }
 }
 
 #[tauri::command]
@@ -683,20 +754,37 @@ pub fn run() {
         .plugin(tauri_plugin_dialog::init())
         .setup(move |app| {
             let app_data = resolve_app_data_dir(app.handle());
+            private_fs::create_private_dir(&app_data)?;
             let settings_path = app_data.join("settings.json");
             let runtime_dir = app_data.join("runtime");
             cleanup_stale_runtime_files(&runtime_dir);
             cleanup_stale_runtime_files(&runtime_dir.join("profile-probe"));
             let binaries_dir = resolve_binaries_dir(app.handle());
             let mut initial_settings = load_settings(&settings_path);
+            if settings::validate_transport(initial_settings.transport).is_err() {
+                initial_settings.transport = TransportMode::Proxy;
+            }
             initial_settings.start_with_windows = is_windows_autostart_enabled();
 
             // Migrate legacy plaintext WireGuard secret on disk to Windows DPAPI automatically
             if let Some(raw) = initial_settings.wireguard_conf_raw.as_deref() {
-                if !raw.starts_with("dpapi:") && !raw.trim().is_empty() {
+                if !raw.starts_with("dpapi:")
+                    && !raw.starts_with("secret-service:")
+                    && !raw.trim().is_empty()
+                {
                     if let Ok(encrypted) = protect_secret(raw) {
                         initial_settings.wireguard_conf_raw = Some(encrypted);
                         let _ = persist_settings(&settings_path, &initial_settings);
+                    } else {
+                        initial_settings.wireguard_conf_raw = None;
+                        initial_settings.wireguard_label = None;
+                        // Remove a legacy plaintext copy even when no keyring is
+                        // available. Re-import from the user's original .conf.
+                        initial_settings.wireguard_profiles.retain(|p| {
+                            p.encrypted_conf.starts_with("dpapi:")
+                                || p.encrypted_conf.starts_with("secret-service:")
+                        });
+                        persist_settings(&settings_path, &initial_settings)?;
                     }
                 }
             }
@@ -730,12 +818,6 @@ pub fn run() {
                 runtime_dir,
                 binaries_dir,
             });
-
-            if start_minimized {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.hide();
-                }
-            }
 
             if should_auto_connect {
                 let app_handle = app.handle().clone();
@@ -803,17 +885,32 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
-            tray_builder.build(app)?;
+            #[cfg(target_os = "linux")]
+            let tray_library_available = linux_bootstrap::tray_library_available();
+            #[cfg(not(target_os = "linux"))]
+            let tray_library_available = true;
+            let tray_available = tray_library_available && tray_builder.build(app).is_ok();
+            app.manage(TrayAvailable(tray_available));
+            if start_minimized && tray_available {
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+            }
 
             Ok(())
         })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let _ = window.hide();
+                if window.app_handle().state::<TrayAvailable>().0 {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    window.app_handle().exit(0);
+                }
             }
         })
         .invoke_handler(tauri::generate_handler![
+            frontend_ready,
             get_state,
             get_settings,
             save_settings,
@@ -881,7 +978,11 @@ mod tests {
         assert_eq!(updated.mode, TunnelMode::WireGuard);
         assert_eq!(updated.wireguard_label.as_deref(), Some("us-free.conf"));
         let stored = updated.wireguard_conf_raw.as_deref().unwrap();
-        assert!(stored.starts_with("dpapi:"));
+        assert!(stored.starts_with(if cfg!(windows) {
+            "dpapi:"
+        } else {
+            "secret-service:"
+        }));
         assert!(!stored.contains("TEST_WG_PRIVATE_KEY"));
 
         let public = PublicAppSettings::from(&updated);
@@ -909,12 +1010,16 @@ mod tests {
                 exe_name: "Discord.exe".to_string(),
                 exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
                 running: false,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord PTB".to_string(),
                 exe_name: "DiscordPTB.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordPTB\\DiscordPTB.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
         ];
         assert_eq!(
@@ -932,18 +1037,24 @@ mod tests {
                 exe_name: "Discord.exe".to_string(),
                 exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord PTB".to_string(),
                 exe_name: "DiscordPTB.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordPTB\\DiscordPTB.exe"),
                 running: true,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
             DiscordInstallation {
                 channel: "Discord Canary".to_string(),
                 exe_name: "DiscordCanary.exe".to_string(),
                 exe_path: PathBuf::from("C:\\DiscordCanary\\DiscordCanary.exe"),
                 running: false,
+                #[cfg(target_os = "linux")]
+                kind: discord::InstallationKind::Native,
             },
         ];
         let targets = pick_targets_for_restart(&installs);
@@ -955,6 +1066,8 @@ mod tests {
             exe_name: "Discord.exe".to_string(),
             exe_path: PathBuf::from("C:\\Discord\\Discord.exe"),
             running: false,
+            #[cfg(target_os = "linux")]
+            kind: discord::InstallationKind::Native,
         }];
         assert_eq!(pick_targets_for_restart(&stopped).len(), 1);
         assert!(pick_targets_for_restart(&[]).is_empty());

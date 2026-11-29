@@ -1,9 +1,14 @@
 [package]
 name = "discord-tunnel"
-version = "0.4.1"
-description = "Split tunneling gratuito para Discord no Windows"
+version = "0.5.0"
+description = "Split tunneling gratuito para Discord no Windows e Linux"
 authors = ["Discord Tunnel"]
 edition = "2021"
+default-run = "discord-tunnel"
+
+[[bin]]
+name = "discord-tunnel-helper"
+path = "src/helper_main.rs"
 
 [lib]
 name = "discord_tunnel_lib"
@@ -11,12 +16,12 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+sha2 = "0.10"
 
 [dependencies]
 tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-single-instance = "2"
-winreg = "0.56"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
@@ -24,6 +29,15 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "soc
 base64 = "0.22"
 getrandom = "0.2"
 thiserror = "2"
+[target.'cfg(target_os = "linux")'.dependencies]
+libc = "0.2"
+openssl = { version = "0.10", features = ["vendored"] }
+openssl-probe = "0.1"
+secret-service = { version = "5.2", default-features = false, features = ["rt-tokio-crypto-openssl"] }
+sha2 = "0.10"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
 windows-sys = { version = "0.59", features = [
   "Win32_Foundation",
   "Win32_Security",

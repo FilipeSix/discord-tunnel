@@ -68,6 +68,12 @@ export default function App({ api = tauriApi }: AppProps) {
   }
 
   useEffect(() => {
+    if (settings.platform !== 'linux' || !api.frontendReady) return;
+    const frame = requestAnimationFrame(() => { void api.frontendReady?.().catch(() => {}); });
+    return () => cancelAnimationFrame(frame);
+  }, [api, settings.platform]);
+
+  useEffect(() => {
     let active = true;
     const listeners: (() => void)[] = [];
     let latestEvent: TunnelState | undefined;
@@ -430,7 +436,7 @@ export default function App({ api = tauriApi }: AppProps) {
         </button>
       </footer>
 
-      <div className="app-meta"><span>GRATUITO · SEM ANÚNCIOS</span><span>v0.4.1</span></div>
+      <div className="app-meta"><span>{settings.platform === 'linux' ? 'LINUX · GRATUITO' : 'GRATUITO · SEM ANÚNCIOS'}</span><span>v0.5.0</span></div>
 
       <WireGuardModal
         open={wgModalOpen}

@@ -1,0 +1,103 @@
+# Linux — prévia 0.5.0
+
+O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x86_64 e aarch64, chaveiro por D-Bus e helper TUN via Polkit. A compatibilidade real de voz, Go Live e dos desktops abaixo continua sujeita à matriz de validação; geração de pacote e testes automatizados não significam certificação em todas as distros.
+
+[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) — AppImage, .deb e .rpm para x64/ARM64 e pacote nativo Arch x86_64, com SHA256SUMS.txt.
+
+## Escolha do pacote
+
+| Sistema | Formato | TUN |
+| --- | --- | --- |
+| Ubuntu 22.04+, Debian 12+, Mint 21+, Pop!_OS 22.04+ | `.deb` | Helper instalado pelo pacote + Polkit |
+| Fedora, Nobara, openSUSE | `.rpm` | Helper instalado pelo pacote + Polkit |
+| Arch, Manjaro, EndeavourOS, CachyOS x86_64 | `.pkg.tar.zst` com pacman | Helper instalado pelo pacote + Polkit |
+| Outros desktops compatíveis | `.AppImage` | Proxy leve; TUN requer pacote nativo |
+| NixOS, Gentoo, sistemas imutáveis | AppImage ou integração nativa da distro | AppImage em Proxy; helper exige instalação root protegida |
+
+A GUI roda como usuário comum. Não execute AppImage/GUI com `sudo`, não use `setcap` em binários graváveis pelo usuário e não copie helpers para `/tmp` para elevá-los.
+
+Os builds usam Ubuntu 22.04/glibc 2.35. OpenSSL é compilado estaticamente apenas no Linux; certificados CA vêm do sistema, descobertos por `openssl-probe`. WebKitGTK/GTK continuam dependências do desktop. Isso não torna o binário compatível com musl/Alpine ou glibc anterior a 2.35. NixOS e sistemas imutáveis podem exigir `appimage-run`/integração própria; não há promessa de TUN em um sandbox.
+
+## Instalação
+
+Baixe os arquivos e `SHA256SUMS.txt` da mesma versão e confira o checksum antes de instalar.
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS.txt
+sudo apt install ./discord-tunnel_0.5.0_amd64.deb
+# Fedora: sudo dnf install ./discord-tunnel-0.5.0-1.x86_64.rpm
+# openSUSE: sudo zypper install ./arquivo.rpm
+```
+
+O nome exato depende da arquitetura; use o arquivo correspondente da release. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` já têm os hashes reais da prévia e foram usadas no makepkg. A publicação no servidor AUR ainda não foi feita. O pacote pacman publicado e validado neste momento é x86_64.
+
+
+### Arch, Manjaro, EndeavourOS e CachyOS
+
+Baixe [discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. No diretório dos downloads:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS.txt
+sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst
+discord-tunnel
+```
+
+O pacman instala as dependências e registra os arquivos do app. A GUI abre sem sudo; para TUN, selecione TUN Completo e autorize a solicitação Polkit do desktop. O pacote inclui `/usr/lib/discord-tunnel/tun-helper`, o sing-box verificado e a política Polkit, sem serviço root permanente. Sessões mínimas precisam de um agente Polkit ativo. WireGuard também exige um chaveiro Secret Service desbloqueado.
+
+Não é necessário compilar nem usar um helper AUR para instalar esse arquivo. Para reproduzir o pacote a partir da receita, use `makepkg` na pasta `packaging/aur` como usuário comum. Não há pacote publicado no servidor AUR ainda.
+
+### AppImage e FUSE
+
+```bash
+chmod +x './discord-tunnel-0.5.0-linux-x86_64.AppImage'
+APPIMAGE_EXTRACT_AND_RUN=1 './discord-tunnel-0.5.0-linux-x86_64.AppImage'
+```
+
+`APPIMAGE_EXTRACT_AND_RUN=1` dispensa FUSE2; outra opção é instalar o pacote de compatibilidade FUSE2 da distro. O TUN fica desativado com uma explicação na interface, mesmo quando o AppImage é extraído. O modo Proxy continua disponível. Para TUN, instale `.deb`, `.rpm` ou um pacote nativo com o helper.
+
+## Discord nativo, Flatpak e Snap
+
+A descoberta inclui binários reais de Discord/PTB/Canary e Vesktop em `/usr/lib`, `/usr/lib64`, `/usr/share`, `/opt`, caminhos XDG e launchers conhecidos do NixOS. Symlinks são deduplicados. Os runtimes de atualizadores do Arch continuam sendo pesquisados com limites de profundidade/quantidade; abra o Discord normalmente uma vez antes de conectar.
+
+Flatpak aceita somente `com.discordapp.Discord`, `com.discordapp.DiscordCanary` e `dev.vencord.Vesktop`, com execução por argv (`flatpak run`) e encerramento pelo ID exato. Snap usa `/snap/bin/discord`. Não existe `sh -c` nem encerramento por nome genérico. Processos nativos precisam corresponder ao caminho e ao UID da sessão.
+
+Proxy leve envia flags Chromium de proxy SOCKS e resolução remota de DNS. Ele não garante voz/transmissão UDP pelo túnel. TUN usa regras de processo/caminho no sing-box e precisa de validação de mídia nas instalações alvo, inclusive Flatpak/Snap. Launchers incomuns podem exigir que o Discord seja fechado manualmente; seleção manual de executável ainda não foi adicionada.
+
+## Chaveiro
+
+Perfis WireGuard usam Secret Service nativo por D-Bus com sessão criptografada DH. Não é necessário `secret-tool`/`libsecret-tools`. Ative e desbloqueie GNOME Keyring, KWallet com serviço `org.freedesktop.secrets`, ou KeePassXC com integração Secret Service. Um desktop Sway/Hyprland mínimo pode não ter nenhum deles ativo.
+
+Sem um chaveiro disponível, a importação falha com uma explicação; o app não grava a chave em texto plano. `settings.json` contém referências aleatórias. A codificação dos itens da prévia anterior é preservada. Perfis DPAPI do Windows precisam ser importados novamente no Linux. Modo somente em memória não foi adicionado.
+
+## Segurança e ciclo de vida do TUN
+
+O botão fica disponível quando há `/dev/net/tun`, `/usr/bin/pkexec` e instalação protegida do helper/sidecar. AppImage e sandbox Flatpak não são elegíveis. Um agente Polkit precisa estar ativo no desktop.
+
+O pacote instala `/usr/lib/discord-tunnel/tun-helper`, `/usr/lib/discord-tunnel/sing-box` e a política `com.discordtunnel.desktop.tun`. A política pede `auth_admin_keep` apenas para uma sessão local ativa. A GUI envia configuração e token por pipe anônimo herdado; eles não aparecem em `ps`/`/proc/.../cmdline`. O helper verifica UID/PID da GUI com pidfd, dono/permissões dos caminhos instalados, hash do sidecar e valida novamente IP público, autenticação da sonda, cifras OpenVPN e dados WireGuard.
+
+Configuração e log efêmeros ficam em `/run/discord-tunnel` (root, `0700`, arquivos `0600`), removidos na saída normal e no encerramento supervisionado. O processo para em STOP/EOF ou morte da GUI, com SIGTERM antes de SIGKILL. O sidecar recebe PDEATHSIG; o log é limitado em tamanho e higienizado antes de ser gravado ou enviado à GUI por pipe. A interface mantém somente um buffer limitado em memória. Regras usam a tabela `20235` e prioridades `30235–30245`; colisões impedem iniciar. O supervisor limpa as regras da sessão após a parada/queda do sidecar. O TUN inclui apenas o UID da sessão e não modifica DNS global do systemd-resolved. Um SIGKILL no próprio supervisor ou pane de kernel não executa destructors; recuperação desse cenário extremo ainda exige teste e pode exigir reiniciar a sessão/sistema.
+
+## Desktop
+
+Wayland + NVIDIA proprietário pode precisar de `discord-tunnel --software-render` (ou a mesma flag no AppImage). Ela define `WEBKIT_DISABLE_DMABUF_RENDERER=1` antes de GTK; há fallback automático somente em Wayland com driver NVIDIA detectado, preservando uma escolha já definida pelo usuário. Nenhuma flag desativa o sandbox do WebKit.
+
+Sem bandeja disponível, a janela permanece visível e fechar encerra o app. Autostart usa XDG e preserva o caminho do AppImage original.
+
+## Desenvolvimento e verificação
+
+No Arch:
+
+```bash
+sudo pacman -S --needed base-devel curl file webkit2gtk-4.1 libayatana-appindicator librsvg patchelf polkit iproute2 dpkg rpm-tools
+pnpm install --frozen-lockfile
+bash scripts/download-sidecars-linux.sh
+pnpm tauri dev
+# Gera AppImage, .deb e RPM com dependências compatíveis entre distros:
+pnpm bundle:linux
+```
+
+O comando `pnpm bundle:linux` empacota o RPM a partir do mesmo payload do .deb com rpmbuild. Ele evita a dependência exclusiva de bandeja que o empacotador padrão do Tauri adiciona conforme a máquina de build; o RPM recomenda Ayatana ou AppIndicator e o app mantém a janela quando a biblioteca de bandeja não existe. Use esse comando para distribuição Linux, em vez do bundle RPM padrão do Tauri. Os binários e hashes do sidecar são preservados sem strip/relink. OpenSSL vendored exige compilador C, make e Perl. O downloader escolhe a arquitetura nativa e verifica SHA-256 pinado de sing-box 1.14.6. Para testes com perfis, execute a suíte dentro de uma sessão D-Bus com chaveiro de teste, como faz `.github/workflows/linux.yml`.
+
+O workflow de release combina instaladores Windows e pacotes Linux, verifica/consolida hashes e atesta todos os arquivos publicados. Builds têm `contents: read`; apenas o job final de publicação recebe escrita.
+
+Veja [a matriz de aceitação](linux-validation.md) para os testes ainda necessários. Voz/Go Live por dez minutos, duas distros e Wayland precisam de desktop/rede reais e não são substituídos pelo Xvfb do CI.

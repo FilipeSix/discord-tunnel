@@ -1,0 +1,182 @@
+name: Linux Multi-Distro
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build-linux:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            runner: ubuntu-22.04
+          - arch: arm64
+            runner: ubuntu-22.04-arm
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+    timeout-minutes: 55
+    env:
+      CARGO_BUILD_JOBS: 2
+      APPIMAGE_EXTRACT_AND_RUN: '1'
+      NO_STRIP: 'true'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - name: Restore Linux Rust cache
+        id: rust-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs', 'src-tauri/build.rs') }}
+          restore-keys: |
+            linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-
+            linux-22-${{ matrix.arch }}-rust-
+      - name: Install Linux desktop dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev build-essential curl file libxdo-dev librsvg2-dev libayatana-appindicator3-dev patchelf gnome-keyring dbus-x11 xvfb desktop-file-utils rpm libfuse2 perl policykit-1 iproute2
+      - run: pnpm install --frozen-lockfile
+      - name: Download pinned Linux sidecar and verify SHA-256
+        run: bash scripts/download-sidecars-linux.sh
+      - name: Check frontend and Rust formatting
+        run: |
+          pnpm typecheck
+          pnpm test
+          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+          pnpm build
+      - name: Test Linux with a real isolated session keyring
+        run: |
+          dbus-run-session -- bash -euc '
+            printf "ci-session-keyring" | gnome-keyring-daemon --unlock --components=secrets
+            cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib
+          '
+      - name: Stage the fixed Polkit helper
+        run: bash scripts/stage-linux-helper.sh
+      - name: Verify live VPNGate TLS compatibility
+        run: cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib live_vpngate_fetch_succeeds_with_native_tls -- --ignored
+      - name: TUN cleanup and probe authentication in an isolated network
+        run: |
+          testbin=$(cargo test --locked --release --manifest-path src-tauri/Cargo.toml --lib --no-run --message-format=json | python3 scripts/cargo-test-binary.py)
+          test -n "$testbin"
+          sudo modprobe tun
+          sudo install -d -m755 /dev/net
+          test -c /dev/net/tun || sudo mknod -m600 /dev/net/tun c 10 200
+          sudo install -d -m755 /usr/lib/discord-tunnel
+          sudo install -m755 src-tauri/target/linux-package/tun-helper /usr/lib/discord-tunnel/tun-helper
+          sudo install -m755 src-tauri/target/linux-package/sing-box /usr/lib/discord-tunnel/sing-box
+          sudo unshare --net --mount --fork env DISCORD_TUNNEL_ISOLATED_TEST=1 "$testbin" tun_helper::tests::isolated_tun_cleanup_after_stop_and_sidecar_crash --ignored --exact --nocapture
+      - name: Build AppImage, Debian and RPM packages
+        run: |
+          pnpm tauri build --bundles appimage,deb -- --locked
+          bash scripts/package-linux-rpm.sh
+      - name: Verify ABI and vendored TLS
+        run: |
+          ! readelf -d src-tauri/target/release/discord-tunnel | grep -E 'NEEDED.*lib(ssl|crypto)\.so'
+          python3 scripts/check-linux-abi.py src-tauri/target/release/discord-tunnel src-tauri/target/release/discord-tunnel-helper
+      - name: Inspect installed package layout
+        run: bash scripts/check-linux-packages.sh
+      - name: Smoke test desktop startup
+        run: |
+          image=$(find "$PWD/src-tauri/target/release/bundle/appimage" -maxdepth 1 -name '*.AppImage' -print -quit)
+          test -n "$image"
+          "$image" --appimage-extract > /dev/null
+          test -x squashfs-root/usr/bin/discord-tunnel-sing-box
+          squashfs-root/usr/bin/discord-tunnel-sing-box version
+          set +e
+          dbus-run-session -- xvfb-run -a timeout 40s "$image" --software-render --smoke-test > linux-startup.log 2>&1
+          status=$?
+          set -e
+          cat linux-startup.log
+          test "$status" = 0
+      - name: Generate checksums
+        run: |
+          mkdir -p linux-artifacts
+          cp src-tauri/target/release/bundle/appimage/*.AppImage linux-artifacts/
+          cp src-tauri/target/release/bundle/deb/*.deb linux-artifacts/
+          cp src-tauri/target/release/bundle/rpm/*.rpm linux-artifacts/
+          cd linux-artifacts
+          sha256sum -- *.AppImage *.deb *.rpm > SHA256SUMS-${{ matrix.arch }}.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.arch }}-preview
+          path: linux-artifacts/*
+          if-no-files-found: error
+      - name: Save Linux Rust cache
+        if: always() && steps.rust-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: linux-22-${{ matrix.arch }}-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs', 'src-tauri/build.rs') }}
+
+  test-windows:
+    if: github.event_name == 'pull_request'
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca
+      - uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: windows-cache
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs') }}
+          restore-keys: windows-rust-
+      - run: pnpm install --frozen-lockfile
+      - shell: pwsh
+        run: ./scripts/download-sidecars.ps1
+      - shell: pwsh
+        run: |
+          pnpm typecheck
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm test
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          pnpm tauri build -- --locked
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Save Windows Rust cache
+        if: always() && steps.windows-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            src-tauri/target
+          key: windows-rust-${{ hashFiles('src-tauri/Cargo.lock') }}-${{ hashFiles('src-tauri/src/**/*.rs') }}

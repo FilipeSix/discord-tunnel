@@ -1,0 +1,131 @@
+name: Arch native package and release
+
+on:
+  push:
+    branches: [feat/linux-native-proxy]
+    paths:
+      - .github/workflows/arch-release.yml
+      - packaging/aur/**
+      - scripts/build-arch-package.sh
+      - scripts/test-arch-*.py
+  pull_request:
+    paths:
+      - .github/workflows/arch-release.yml
+      - packaging/aur/**
+      - scripts/build-arch-package.sh
+      - scripts/test-arch-*.py
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-test-arch:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 35
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare isolated TUN device
+        run: |
+          sudo modprobe tun
+          sudo install -d -m755 /dev/net
+          test -c /dev/net/tun || sudo mknod -m600 /dev/net/tun c 10 200
+      - name: Build with makepkg and test pacman installation in Arch
+        run: |
+          mkdir -p arch-artifacts
+          docker run --rm --network=none --entrypoint /usr/bin/true archlinux@sha256:a1d4b509c51fc68dcc7ee1f88342fe26b1f65e6775c3aff26f196141e6c76a6f
+          # Install signed Arch dependencies during setup. Network is disabled
+          # before any TUN test, inside the disposable container's own namespace.
+          docker create --name discord-tunnel-arch \
+            --cap-add NET_ADMIN --device /dev/net/tun \
+            --sysctl net.ipv6.conf.all.disable_ipv6=0 \
+            -e DISCORD_TUNNEL_ARCH_TEST=1 \
+            -v "$PWD:/source:ro" -v "$PWD/arch-artifacts:/output" \
+            archlinux@sha256:a1d4b509c51fc68dcc7ee1f88342fe26b1f65e6775c3aff26f196141e6c76a6f \
+            /usr/bin/sleep infinity
+          docker start discord-tunnel-arch
+          docker exec discord-tunnel-arch /usr/bin/bash /source/scripts/build-arch-package.sh
+          docker network disconnect bridge discord-tunnel-arch
+          docker exec discord-tunnel-arch /usr/bin/python /source/scripts/test-arch-tun.py
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: arch-native-x64
+          path: arch-artifacts/*
+          if-no-files-found: error
+
+  publish-arch:
+    if: github.event_name == 'push' && github.repository == 'FilipeSix/discord-tunnel' && github.ref == 'refs/heads/feat/linux-native-proxy'
+    needs: build-and-test-arch
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+      id-token: write
+      attestations: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: FilipeSix/discord-tunnel
+      TAG: v0.5.0-linux-preview.1
+    steps:
+      # No checkout or execution of application/package build code with write access.
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: arch-native-x64
+          path: verified-arch
+      - name: Verify package and preserve existing release hashes
+        run: |
+          set -euo pipefail
+          (cd verified-arch && sha256sum --check SHA256SUMS-arch-x64.txt)
+          gh api "repos/$GH_REPO/releases/tags/$TAG" > release.json
+          mkdir release-files
+          cp verified-arch/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst release-files/
+          python3 - <<'PY'
+          import hashlib, json, pathlib, re
+          release = json.loads(pathlib.Path('release.json').read_text())
+          assert not release['draft'] and release['prerelease']
+          assert release['target_commitish'] == 'f456b8140381e3a524922e59d002e55abe45a9e0'
+          hashes = {}
+          for asset in release['assets']:
+              name = asset['name']
+              if name == 'SHA256SUMS.txt':
+                  continue
+              assert re.fullmatch(r'[A-Za-z0-9_.-]+', name), name
+              assert asset['state'] == 'uploaded'
+              digest = asset['digest'].removeprefix('sha256:')
+              assert re.fullmatch(r'[a-f0-9]{64}', digest)
+              hashes[name] = digest
+          native = pathlib.Path('release-files/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst')
+          digest = hashlib.sha256(native.read_bytes()).hexdigest()
+          assert native.name not in hashes or hashes[native.name] == digest, 'Bump pkgrel instead of replacing a published native package'
+          hashes[native.name] = digest
+          pathlib.Path('release-files/SHA256SUMS.txt').write_text(''.join(f'{digest}  {name}\n' for name, digest in sorted(hashes.items())), encoding='utf-8')
+          body = release['body']
+          lines = body.splitlines()
+          for i, line in enumerate(lines):
+              if line.startswith('- **Arch, Manjaro'):
+                  lines[i] = '- **Arch, Manjaro, EndeavourOS e CachyOS x86_64:** pacote nativo `.pkg.tar.zst` para Proxy + TUN. AppImage continua disponível para uso portátil em Proxy.'
+              if line.startswith('- `SHA256SUMS.txt`'):
+                  lines[i] = '- `SHA256SUMS.txt` contém os hashes de todos os pacotes publicados.'
+          body = '\n'.join(lines).replace('Os pacotes são os mesmos bytes da', 'Os seis pacotes AppImage/.deb/.rpm são os mesmos bytes da')
+          marker = '## Instalação nativa no Arch e derivados'
+          if marker not in body:
+              body += '\n\n' + marker + '\n\nBaixe `discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst` e `SHA256SUMS.txt`, então execute:\n\n```bash\nsha256sum --check --ignore-missing SHA256SUMS.txt\nsudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst\ndiscord-tunnel\n```\n\nAbra a GUI sem sudo. O pacote instala os executáveis root e a política Polkit nos caminhos fixos corretos; o modo TUN pede autorização pelo agente Polkit do desktop. Nenhum serviço privilegiado permanente é instalado. Perfis WireGuard exigem um chaveiro Secret Service desbloqueado.\n\nO pacote foi produzido pelo makepkg em Arch Linux e testado com pacman, dependências, integridade dos executáveis e TUN em contêiner de rede isolada. Isso não substitui a validação de voz, Go Live ou Wayland num desktop real. A receita PKGBUILD no repositório contém hashes reais; ainda não foi publicada no servidor AUR.\n'
+          pathlib.Path('release-notes.md').write_text(body, encoding='utf-8')
+          PY
+      - uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be
+        with:
+          subject-path: release-files/*
+      - name: Publish the native Arch package
+        run: |
+          set -euo pipefail
+          if ! gh release view "$TAG" --json assets --jq '.assets[].name' | grep -Fxq discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst; then
+            gh release upload "$TAG" release-files/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst
+          fi
+          gh release upload "$TAG" release-files/SHA256SUMS.txt --clobber
+          gh release edit "$TAG" --notes-file release-notes.md
+          gh release view "$TAG" --json url,assets --jq '{url,assets:[.assets[].name]}'

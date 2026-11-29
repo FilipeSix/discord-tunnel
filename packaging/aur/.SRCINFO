@@ -1,0 +1,33 @@
+pkgbase = discord-tunnel-bin
+	pkgdesc = Uma rota gratuita dedicada ao Discord, com Proxy e TUN Polkit
+	pkgver = 0.5.0
+	pkgrel = 1
+	url = https://github.com/FilipeSix/discord-tunnel
+	arch = x86_64
+	arch = aarch64
+	license = LicenseRef-Unspecified
+	depends = glibc>=2.35
+	depends = libgcc
+	depends = gtk3
+	depends = webkit2gtk-4.1
+	depends = dbus
+	depends = polkit
+	depends = iproute2
+	depends = xdg-utils
+	optdepends = libayatana-appindicator: bandeja do sistema
+	optdepends = gnome-keyring: Secret Service para perfis WireGuard
+	optdepends = kwallet: Secret Service no Plasma
+	optdepends = keepassxc: provedor alternativo de Secret Service
+	optdepends = polkit-kde-agent: agente de autenticação para sessões mínimas
+	provides = discord-tunnel
+	conflicts = discord-tunnel
+	noextract = discord-tunnel-0.5.0-amd64.deb
+	noextract = discord-tunnel-0.5.0-arm64.deb
+	options = !strip
+	options = !debug
+	source_x86_64 = discord-tunnel-0.5.0-amd64.deb::https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel_0.5.0_amd64.deb
+	sha256sums_x86_64 = e31dc39625dfca369d3c0d3acd695455676f449c7643869a67d457eedd5099e9
+	source_aarch64 = discord-tunnel-0.5.0-arm64.deb::https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel_0.5.0_arm64.deb
+	sha256sums_aarch64 = 86b9480943a8c5d9d6a7c59579a15b68f1b47803c46440ee42a75245b4d91676
+
+pkgname = discord-tunnel-bin

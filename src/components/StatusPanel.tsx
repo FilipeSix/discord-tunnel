@@ -34,6 +34,8 @@ export function StatusPanel({
   onRestartDiscord,
   health,
 }: StatusPanelProps) {
+  const isLinux = settings.platform === 'linux';
+  const tunAvailable = settings.tunAvailable ?? true;
   const runningInstalls = installations.filter((i) => i.running);
   const hasAny = installations.length > 0;
   const discordLabel =
@@ -167,10 +169,11 @@ export function StatusPanel({
           onChange={(e) => onTransportChange(e.target.value as TransportMode)}
         >
           <option value="proxy">Proxy leve · sem admin</option>
-          <option value="tun">TUN · TCP + UDP</option>
+          <option value="tun" disabled={!tunAvailable}>{tunAvailable ? 'TUN · TCP + UDP' : 'TUN · indisponível no Linux'}</option>
         </select>
       </div>
       </div>
+      {isLinux && <p className="health-line">{settings.tunUnavailableReason ?? (tunAvailable ? 'Linux: TUN disponível com autorização Polkit. Proxy leve aceita Discord nativo, Flatpak e Snap.' : 'Linux: Proxy leve disponível. Instale o pacote nativo e Polkit para usar TUN.')}</p>}
     </section>
 
     <details className="panel preferences-panel">
@@ -200,11 +203,11 @@ export function StatusPanel({
         <label className="checkbox-row">
           <input
             type="checkbox"
-            aria-label="Iniciar com o Windows (minimizado na bandeja)"
+            aria-label={isLinux ? 'Iniciar com a sessão (minimizado na bandeja)' : 'Iniciar com o Windows (minimizado na bandeja)'}
             checked={settings.startWithWindows}
             onChange={(e) => onSettingToggle('startWithWindows', e.target.checked)}
           />
-          <span className="preference-copy"><strong>Iniciar com o Windows</strong><small>Abrir minimizado na bandeja</small></span>
+          <span className="preference-copy"><strong>{isLinux ? 'Iniciar com a sessão' : 'Iniciar com o Windows'}</strong><small>Abrir minimizado na bandeja</small></span>
         </label>
 
         {settings.startWithWindows && (

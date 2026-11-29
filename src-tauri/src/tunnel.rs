@@ -1,11 +1,15 @@
+#[cfg(target_os = "linux")]
+use crate::job_object::PlatformCommandExt;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+#[cfg(windows)]
 use std::ffi::OsStr;
-use std::fs::File;
-use std::io::{self, BufRead, BufReader, Write};
+use std::io;
+#[cfg(windows)]
+use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, TcpListener};
-use std::os::windows::ffi::OsStrExt;
-use std::os::windows::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::{ffi::OsStrExt, process::CommandExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::AtomicBool;
@@ -15,17 +19,24 @@ use std::time::{Duration, Instant};
 use tokio::net::TcpStream;
 use tokio::sync::Mutex;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
-use windows_sys::Win32::System::Threading::WaitForSingleObject;
-use windows_sys::Win32::UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW};
+#[cfg(windows)]
+use windows_sys::Win32::{
+    Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0},
+    System::Threading::WaitForSingleObject,
+    UI::Shell::{ShellExecuteExW, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW},
+};
 
 use crate::diagnostics::{sanitize_logs, HealthSnapshot};
 use crate::dpapi::unprotect_secret;
 use crate::job_object::KillOnCloseJob;
 use crate::quality::{now_secs, ServerHistory};
 use crate::settings::{AppSettings, TransportMode, TunnelMode};
-use crate::singbox_config::{build_singbox_config, ProbeConfig, SingboxMode};
-use crate::tun_helper::{elevated_runtime_dir, TunEndpointPayload, TunHelperRequest};
+use crate::singbox_config::ProbeConfig;
+use crate::singbox_config::{build_singbox_config, SingboxMode};
+#[cfg(windows)]
+use crate::tun_helper::elevated_runtime_dir;
+use crate::tun_protocol::TunEndpointPayload;
+use crate::tun_protocol::TunHelperRequest;
 use crate::vpngate::{is_public_unicast_ip, parse_vpngate_csv, VpnGateServer};
 use crate::wireguard::parse_wireguard_conf;
 
@@ -235,9 +246,23 @@ pub fn select_quick_candidates(
 }
 
 pub fn find_singbox_binary(binaries_dir: &Path) -> Result<PathBuf, String> {
+    #[cfg(windows)]
     let candidates = [
         binaries_dir.join("sing-box-x86_64-pc-windows-msvc.exe"),
         binaries_dir.join("sing-box.exe"),
+    ];
+    #[cfg(target_os = "linux")]
+    let candidates = [
+        binaries_dir.join(format!(
+            "discord-tunnel-sing-box-{}-unknown-linux-gnu",
+            std::env::consts::ARCH
+        )),
+        binaries_dir.join("discord-tunnel-sing-box"),
+        binaries_dir.join(format!(
+            "sing-box-{}-unknown-linux-gnu",
+            std::env::consts::ARCH
+        )),
+        binaries_dir.join("sing-box"),
     ];
     for c in candidates {
         if c.is_file() {
@@ -250,6 +275,7 @@ pub fn find_singbox_binary(binaries_dir: &Path) -> Result<PathBuf, String> {
     ))
 }
 
+#[cfg(windows)]
 fn to_wide_null(s: &str) -> Vec<u16> {
     OsStr::new(s)
         .encode_wide()
@@ -257,11 +283,15 @@ fn to_wide_null(s: &str) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(windows)]
 struct OwnedWinHandle(HANDLE);
 
+#[cfg(windows)]
 unsafe impl Send for OwnedWinHandle {}
+#[cfg(windows)]
 unsafe impl Sync for OwnedWinHandle {}
 
+#[cfg(windows)]
 impl OwnedWinHandle {
     fn is_signaled(&self) -> bool {
         if self.0.is_null() {
@@ -279,6 +309,7 @@ impl OwnedWinHandle {
     }
 }
 
+#[cfg(windows)]
 impl Drop for OwnedWinHandle {
     fn drop(&mut self) {
         if !self.0.is_null() {
@@ -289,11 +320,14 @@ impl Drop for OwnedWinHandle {
 }
 
 enum ActiveProcess {
+    #[cfg(target_os = "linux")]
+    LinuxTun(crate::tun_helper::Session),
     Direct {
         child: Child,
         _job: KillOnCloseJob,
         session_files: Vec<PathBuf>,
     },
+    #[cfg(windows)]
     ElevatedTun {
         ctrl_stream: Option<std::net::TcpStream>,
         process_handle: OwnedWinHandle,
@@ -315,6 +349,8 @@ struct HealthProbe {
 impl ActiveProcess {
     fn terminate(&mut self) {
         match self {
+            #[cfg(target_os = "linux")]
+            ActiveProcess::LinuxTun(session) => session.stop(),
             ActiveProcess::Direct {
                 child,
                 session_files,
@@ -326,6 +362,7 @@ impl ActiveProcess {
                     let _ = std::fs::remove_file(f);
                 }
             }
+            #[cfg(windows)]
             ActiveProcess::ElevatedTun {
                 ctrl_stream,
                 process_handle,
@@ -342,7 +379,10 @@ impl ActiveProcess {
 
     fn has_exited(&mut self) -> bool {
         match self {
+            #[cfg(target_os = "linux")]
+            ActiveProcess::LinuxTun(session) => session.exited(),
             ActiveProcess::Direct { child, .. } => child.try_wait().ok().flatten().is_some(),
+            #[cfg(windows)]
             ActiveProcess::ElevatedTun { process_handle, .. } => process_handle.is_signaled(),
         }
     }
@@ -355,6 +395,8 @@ struct TunnelInner {
     cached_vpngate: Option<(Instant, Vec<VpnGateServer>)>,
     tried_hosts: Vec<String>,
     last_log_path: Option<PathBuf>,
+    #[cfg(target_os = "linux")]
+    last_tun_logs: Option<crate::tun_helper::Logs>,
     history: ServerHistory,
     measured: HashMap<String, (Instant, u64)>,
     health_probe: Option<HealthProbe>,
@@ -462,6 +504,8 @@ impl TunnelManager {
                 cached_vpngate: None,
                 tried_hosts: Vec::new(),
                 last_log_path: None,
+                #[cfg(target_os = "linux")]
+                last_tun_logs: None,
                 history,
                 measured: HashMap::new(),
                 health_probe: None,
@@ -540,6 +584,10 @@ impl TunnelManager {
     }
 
     pub async fn recent_logs(&self, max_lines: usize) -> Vec<String> {
+        #[cfg(target_os = "linux")]
+        if let Some(logs) = self.inner.lock().await.last_tun_logs.clone() {
+            return sanitize_logs(logs.snapshot(max_lines));
+        }
         let log_path = self.inner.lock().await.last_log_path.clone();
         match log_path {
             Some(path) => sanitize_logs(read_tail_lines(&path, max_lines)),
@@ -756,6 +804,7 @@ impl TunnelManager {
     where
         F: Fn(TunnelState) + Send + Sync + 'static,
     {
+        crate::settings::validate_transport(settings.transport)?;
         self.set_auto_reconnect(settings.auto_reconnect);
         let on_state: Arc<dyn Fn(TunnelState) + Send + Sync> = Arc::new(on_state);
         self.connect_with_callback(
@@ -1043,7 +1092,7 @@ impl TunnelManager {
         gen: u64,
         on_state: &Arc<dyn Fn(TunnelState) + Send + Sync>,
     ) -> Result<TunnelState, String> {
-        std::fs::create_dir_all(runtime_dir)
+        crate::private_fs::create_private_dir(runtime_dir)
             .map_err(|e| format!("Não foi possível criar pasta temporária: {e}"))?;
 
         let singbox = find_singbox_binary(binaries_dir)?;
@@ -1306,10 +1355,14 @@ impl TunnelManager {
         let log_path = runtime_dir.join(format!("singbox-{session_id}.log"));
         cleanup_old_logs(runtime_dir, &log_path);
         self.inner.lock().await.last_log_path = Some(log_path.clone());
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.lock().await.last_tun_logs = None;
+        }
 
         let cfg_text = serde_json::to_string_pretty(cfg)
             .map_err(|e| format!("Falha ao serializar config sing-box: {e}"))?;
-        std::fs::write(&cfg_path, cfg_text)
+        crate::private_fs::write_private(&cfg_path, cfg_text)
             .map_err(|e| format!("Falha ao salvar configuração temporária: {e}"))?;
 
         let check = Command::new(singbox)
@@ -1354,37 +1407,49 @@ impl TunnelManager {
         reported_ping_ms: Option<u64>,
         gen: u64,
     ) -> Result<TunnelState, String> {
-        let probe_password = random_hex_token(16)?;
-        let probe = ProbeConfig {
-            port: probe_port,
-            username: "probe".to_string(),
-            password: probe_password,
-        };
-        let req = TunHelperRequest {
-            endpoint,
-            resolved_peer_ip: resolved_peer_ip.to_string(),
-            probe: probe.clone(),
-        };
+        {
+            let probe_password = random_hex_token(16)?;
+            let probe = ProbeConfig {
+                port: probe_port,
+                username: "probe".to_string(),
+                password: probe_password,
+            };
+            let req = TunHelperRequest {
+                endpoint,
+                resolved_peer_ip: resolved_peer_ip.to_string(),
+                probe: probe.clone(),
+            };
 
-        self.inner.lock().await.last_log_path =
-            Some(elevated_runtime_dir().join("singbox-tun.log"));
+            #[cfg(windows)]
+            {
+                self.inner.lock().await.last_log_path =
+                    Some(elevated_runtime_dir().join("singbox-tun.log"));
+            }
 
-        let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
+            let active = tokio::task::spawn_blocking(move || spawn_native_elevated_tun_helper(req))
+                .await
+                .map_err(|e| format!("Erro interno ao iniciar helper TUN: {e}"))??;
+
+            #[cfg(target_os = "linux")]
+            if let ActiveProcess::LinuxTun(session) = &active {
+                let mut state = self.inner.lock().await;
+                state.last_log_path = None;
+                state.last_tun_logs = Some(session.logs.clone());
+            }
+
+            self.wait_and_verify_active(
+                active,
+                probe.port,
+                Some((probe.username.as_str(), probe.password.as_str())),
+                mode,
+                TransportMode::Tun,
+                server_name,
+                ping_target,
+                reported_ping_ms,
+                gen,
+            )
             .await
-            .map_err(|e| format!("Erro interno ao iniciar helper TUN: {e}"))??;
-
-        self.wait_and_verify_active(
-            active,
-            probe.port,
-            Some((probe.username.as_str(), probe.password.as_str())),
-            mode,
-            TransportMode::Tun,
-            server_name,
-            ping_target,
-            reported_ping_ms,
-            gen,
-        )
-        .await
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1401,7 +1466,14 @@ impl TunnelManager {
         gen: u64,
     ) -> Result<TunnelState, String> {
         let mut ready = false;
-        for _ in 0..25 {
+        // Allow time for the Linux desktop authentication agent. Cancellation
+        // remains checked every 400 ms, including while its prompt is visible.
+        let attempts = if cfg!(target_os = "linux") && transport == TransportMode::Tun {
+            300
+        } else {
+            25
+        };
+        for _ in 0..attempts {
             if self.generation.load(Ordering::SeqCst) != gen {
                 active.terminate();
                 return Err("Conexão cancelada.".to_string());
@@ -1482,7 +1554,7 @@ fn spawn_direct_singbox(
     log_path: &Path,
 ) -> Result<ActiveProcess, String> {
     let job = KillOnCloseJob::new().map_err(|e| format!("Falha ao criar Win32 Job Object: {e}"))?;
-    let stderr_stdio = File::create(log_path)
+    let stderr_stdio = crate::private_fs::private_file(log_path)
         .map(Stdio::from)
         .unwrap_or_else(|_| Stdio::null());
 
@@ -1510,6 +1582,7 @@ fn spawn_direct_singbox(
 
 /// Launches `discord-tunnel.exe --tun-helper` elevated via UAC and transfers the validated
 /// endpoint payload over a token-authenticated loopback socket (zero .ps1 files in %APPDATA%).
+#[cfg(windows)]
 fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProcess, String> {
     let current_exe = std::env::current_exe()
         .map_err(|e| format!("Não foi possível localizar o executável do app: {e}"))?;
@@ -1592,6 +1665,11 @@ fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProce
     }
 
     Err("Tempo esgotado aguardando o helper TUN elevado responder.".to_string())
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_native_elevated_tun_helper(req: TunHelperRequest) -> Result<ActiveProcess, String> {
+    crate::tun_helper::spawn(req).map(ActiveProcess::LinuxTun)
 }
 
 async fn resolve_peer_ip(host: &str) -> Result<String, String> {
@@ -1713,6 +1791,34 @@ fn socks_client(
 mod tests {
     use super::*;
 
+    fn sleeping_command() -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"]);
+            cmd
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let mut cmd = Command::new("/bin/sleep");
+            cmd.arg("30");
+            cmd
+        }
+    }
+
+    fn failing_command() -> Command {
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("cmd");
+            cmd.args(["/C", "exit 1"]);
+            cmd
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Command::new("/bin/false")
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_prevents_a_queued_connect_from_starting_and_ending_in_error() {
         let manager = TunnelManager::new();
@@ -1741,8 +1847,7 @@ mod tests {
         let config = dir.path().join("config-test.json");
         std::fs::write(&config, "private runtime data").unwrap();
         let job = KillOnCloseJob::new().unwrap();
-        let child = Command::new("cmd")
-            .args(["/C", "ping -n 30 127.0.0.1 >nul"])
+        let child = sleeping_command()
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
@@ -1773,8 +1878,7 @@ mod tests {
         manager.health_interval = Duration::from_millis(1);
         manager.set_auto_reconnect(false);
         let job = KillOnCloseJob::new().unwrap();
-        let child = Command::new("powershell")
-            .args(["-NoProfile", "-Command", "Start-Sleep -Seconds 30"])
+        let child = sleeping_command()
             .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1813,7 +1917,15 @@ mod tests {
             dir.path().into(),
             Arc::new(|_| {}),
         );
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Windows may take >500 ms to reject a closed loopback SOCKS socket.
+        // Wait for the observable first health result instead of a scheduler race.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while manager.health().await.status != "degraded" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("health check did not report the dead tunnel");
         assert_eq!(manager.health().await.status, "degraded");
         assert_eq!(manager.health().await.consecutive_failures, 1);
         assert!(matches!(
@@ -2010,8 +2122,7 @@ mod tests {
     async fn exit_watcher_detects_unexpected_sidecar_crash() {
         let manager = TunnelManager::new();
         let job = KillOnCloseJob::new().unwrap();
-        let child = Command::new("cmd")
-            .args(["/C", "exit 1"])
+        let child = failing_command()
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .unwrap();
