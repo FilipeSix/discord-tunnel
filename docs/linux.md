@@ -61,13 +61,13 @@ A descoberta inclui binários reais de Discord/PTB/Canary e Vesktop em `/usr/lib
 
 Flatpak aceita somente `com.discordapp.Discord`, `com.discordapp.DiscordCanary` e `dev.vencord.Vesktop`, com execução por argv (`flatpak run`) e encerramento pelo ID exato. Snap usa `/snap/bin/discord`. Não existe `sh -c` nem encerramento por nome genérico. Processos nativos precisam corresponder ao caminho e ao UID da sessão.
 
-Proxy leve envia flags Chromium de proxy SOCKS e resolução remota de DNS. Ele não garante voz/transmissão UDP pelo túnel. TUN usa regras de processo/caminho no sing-box e precisa de validação de mídia nas instalações alvo, inclusive Flatpak/Snap. Launchers incomuns podem exigir que o Discord seja fechado manualmente; seleção manual de executável ainda não foi adicionada.
+Proxy leve envia flags Chromium de proxy SOCKS e resolução remota de DNS. Ele não garante voz/transmissão UDP pelo túnel. TUN usa regras de processo/caminho no sing-box e precisa de validação de mídia nas instalações alvo, inclusive Flatpak/Snap. Launchers incomuns podem exigir que o Discord seja fechado manualmente; na versão de desenvolvimento, Preferências permite escolher o binário nativo manualmente. Scripts/atalhos não são aceitos pelo seletor. A prévia publicada anteriormente mantém seu comportamento original.
 
 ## Chaveiro
 
 Perfis WireGuard usam Secret Service nativo por D-Bus com sessão criptografada DH. Não é necessário `secret-tool`/`libsecret-tools`. Ative e desbloqueie GNOME Keyring, KWallet com serviço `org.freedesktop.secrets`, ou KeePassXC com integração Secret Service. Um desktop Sway/Hyprland mínimo pode não ter nenhum deles ativo.
 
-Sem um chaveiro disponível, a importação falha com uma explicação; o app não grava a chave em texto plano. `settings.json` contém referências aleatórias. A codificação dos itens da prévia anterior é preservada. Perfis DPAPI do Windows precisam ser importados novamente no Linux. Modo somente em memória não foi adicionado.
+Sem um chaveiro disponível, a importação falha com uma explicação; o app não grava a chave em texto plano. `settings.json` contém referências aleatórias. A codificação dos itens da prévia anterior é preservada. Perfis DPAPI do Windows precisam ser importados novamente no Linux. Na versão de desenvolvimento, é possível optar explicitamente por usar o perfil somente nesta sessão, sem chaveiro nem persistência do perfil. Consulte [a continuidade da 0.5.0](continuidade-0.5.0.md); esse recurso requer um build posterior à preview.1.
 
 ## Segurança e ciclo de vida do TUN
 

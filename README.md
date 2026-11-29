@@ -8,6 +8,8 @@ A versão publicada para Windows é a 0.4.1. A prévia 0.5.0 acrescenta suporte 
 
 Para Arch e derivados x86_64, já há [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst), instalável com `sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst`. Depois, abra `discord-tunnel` como usuário comum.
 
+As mudanças de desenvolvimento posteriores à primeira prévia incluem seletor manual do Discord, perfis somente nesta sessão e novos formatos de pacote. Consulte [a continuidade da 0.5.0](docs/continuidade-0.5.0.md); os downloads da preview.1 mantêm os binários originais até uma nova release.
+
 ## Recursos da base 0.4.1
 
 - Interface atualizada em React 19 e Lucide, com tema grafite, preferências recolhíveis e um novo ícone em múltiplas resoluções.

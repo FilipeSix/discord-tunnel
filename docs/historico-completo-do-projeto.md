@@ -5,6 +5,8 @@
 > Base de código conferida antes deste relatório: [main em 4e614d2](https://github.com/FilipeSix/discord-tunnel/commit/4e614d2d25fb57f3131065ba7f97685839b370f3).
 > Este arquivo é um retrato do trabalho realizado até essa conferência. Os links de commit preservam o estado descrito mesmo que a main evolua.
 
+Continuação posterior a este retrato: [perfis de sessão, seletor manual e novos pacotes da 0.5.0](continuidade-0.5.0.md).
+
 ## 1. O que existe hoje
 
 O Discord Tunnel é um aplicativo desktop que procura encaminhar o tráfego do Discord por um servidor de saída fora do Brasil, mantendo os demais aplicativos na conexão normal. A motivação inicial foi o relato de restrições regionais no Discord. O projeto não tem backend próprio pago, assinatura obrigatória do aplicativo nem servidores próprios.
