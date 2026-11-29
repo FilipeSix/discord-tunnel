@@ -75,3 +75,6 @@ console.log(JSON.stringify(reports, null, 2));
 // inspection through read-only CI log tools when local browser control is unavailable.
 console.log('UI_PREVIEW_PNG_BASE64=' + (await fs.readFile('ui-screenshots/chromium-windows-disconnected.png')).toString('base64'));
 console.log('UI_CONNECTED_PNG_BASE64=' + (await fs.readFile('ui-screenshots/webkit-linux-connected.png')).toString('base64'));
+
+console.log('UI_SERVERS_PNG_BASE64=' + (await fs.readFile('ui-screenshots/chromium-servers.png')).toString('base64'));
+console.log('UI_PROFILES_PNG_BASE64=' + (await fs.readFile('ui-screenshots/chromium-profiles.png')).toString('base64'));

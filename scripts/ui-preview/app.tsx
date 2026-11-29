@@ -5,7 +5,7 @@ import type { TunnelApi } from '/src/api.ts';
 import type { AppSettings, TunnelState } from '/src/types.ts';
 const params = new URLSearchParams(location.search);
 let settings: AppSettings = { platform: params.get('platform') === 'linux' ? 'linux' : 'windows', tunAvailable: true, mode: 'quick', transport: 'proxy', country: 'AUTO', autoRestartDiscord: true, hasWireguardConf: true, wireguardLabel: 'Netherlands', autoReconnect: true, startWithWindows: false, autoConnectOnStart: false, wireguardProfiles: [{ id: 'nl', label: 'Netherlands' }, { id: 'us', label: 'United States' }], selectedWireguardProfileId: 'nl' };
-const connected: TunnelState = { status: 'connected', country: 'NL', exitIp: '198.51.100.42', serverName: 'Netherlands � WireGuard', latencyMs: 42, mode: 'quick', transport: 'proxy', proxyPort: 10808 };
+const connected: TunnelState = { status: 'connected', country: 'NL', exitIp: '198.51.100.42', serverName: 'Netherlands - WireGuard', latencyMs: 42, mode: 'quick', transport: 'proxy', proxyPort: 10808 };
 let state: TunnelState = params.get('state') === 'connected' ? connected : params.get('state') === 'connecting' ? { status: 'connecting', step: 'Comparando as melhores rotas at� o Discord...' } : params.get('state') === 'error' ? { status: 'error', message: 'Este servidor n�o respondeu. Escolha outra rota e tente novamente.' } : { status: 'disconnected' };
 let changed: ((state: TunnelState) => void) | undefined;
 const servers = [
