@@ -63,7 +63,7 @@ export function ServerListModal({
               onClick={() => onSelect(srv.hostname)}
             >
               <div className="server-item-main">
-                <span className="country-tag">{srv.countryShort}</span>
+                <span className="country-tag" data-country={srv.countryShort} title={srv.countryLong}>{srv.countryShort}</span>
                 <div className="server-item-text">
                   <strong>{srv.hostname}</strong>
                   <span>

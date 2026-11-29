@@ -1,0 +1,57 @@
+name: UI Visual Checks
+
+on:
+  push:
+    branches: [design/blue-orbit]
+    paths:
+      - 'src/**'
+      - 'scripts/ui-preview/**'
+      - '.github/workflows/ui-visual.yml'
+  pull_request:
+    paths:
+      - 'src/**'
+      - 'scripts/ui-preview/**'
+      - '.github/workflows/ui-visual.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1
+        with:
+          version: 10
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
+        with:
+          node-version: 22
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - name: Install isolated visual-test tooling
+        run: |
+          npm install --prefix /tmp/discord-ui-tools --no-package-lock --no-audit --no-fund playwright@1.65.1
+          /tmp/discord-ui-tools/node_modules/.bin/playwright install --with-deps chromium webkit
+      - name: Inspect shared UI in Chromium and WebKit with simulated data
+        run: |
+          pnpm exec vite --host 127.0.0.1 --port 5178 > ui-vite.log 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" || true' EXIT
+          for attempt in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:5178/scripts/ui-preview/index.html > /dev/null; then break; fi
+            sleep 1
+          done
+          node scripts/ui-preview/check.mjs
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: ui-visual-preview
+          path: |
+            ui-screenshots/*
+            ui-vite.log
+          if-no-files-found: error
