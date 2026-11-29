@@ -4,18 +4,22 @@
 
 ## Downloads atuais (prévias 0.5.0)
 
+O visual compartilhado de Windows e Linux foi renovado com tema azul profundo, botão circular de conexão, globo em SVG e animações curtas em CSS, respeitando movimento reduzido. A mudança acrescenta cerca de 2,7 kB comprimidos ao frontend, sem novas dependências de produção; não altera o funcionamento do túnel. Veja a [mudança integrada](https://github.com/FilipeSix/discord-tunnel/pull/5) e a [validação visual em Chromium e WebKit](https://github.com/FilipeSix/discord-tunnel/actions/runs/46299983225).
+
 Windows e Linux têm releases separadas, com instaladores individuais e `SHA256SUMS.txt` em cada uma.
 
 | Plataforma | Downloads |
 | --- | --- |
-| Windows 10/11 x64 | [Instalador .exe](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.1/discord-tunnel-0.5.0-windows-x86_64-setup.exe) · [MSI](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.1/discord-tunnel-0.5.0-windows-x86_64.msi) · [Release Windows](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-windows-preview.1) |
-| Linux x86_64 e ARM64 | [Release Linux](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.2) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman |
+| Windows 10/11 x64 | [Instalador .exe](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.2/discord-tunnel-0.5.0-windows-x86_64-setup.exe) · [MSI](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.2/discord-tunnel-0.5.0-windows-x86_64.msi) · [Release Windows](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-windows-preview.2) |
+| Linux x86_64 e ARM64 | [Release Linux](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.3) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman |
 
-São os mesmos binários da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46288850805), sem recompilação nesta publicação. Os nomes de download foram simplificados e os hashes conferidos. As releases anteriores continuam disponíveis.
+Se você já usa outra prévia 0.5.0, feche o aplicativo e reinstale o pacote para receber o novo visual: a versão interna continua 0.5.0.
+
+São os mesmos binários da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46299983212), sem recompilação nesta publicação. Os nomes de download foram simplificados e os hashes conferidos. As releases anteriores continuam disponíveis.
 
 As prévias incluem seleção com três amostras por servidor e comparação de rotas pelo túnel, comparação de perfis WireGuard, aviso de lentidão persistente, seletor manual do Discord e perfis somente nesta sessão. Veja [medições e limites](docs/latency-selection.md) e [continuidade da 0.5.0](docs/continuidade-0.5.0.md).
 
-Para Arch e derivados x86_64, baixe o [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.2/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e instale com `sudo pacman -U ./discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst`. Há também pacote aarch64 na release; seu payload foi verificado, sem certificação de desktop Arch ARM real. Abra a GUI como usuário comum.
+Para Arch e derivados x86_64, baixe o [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.3/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e instale com `sudo pacman -U ./discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst`. Há também pacote aarch64 na release; seu payload foi verificado, sem certificação de desktop Arch ARM real. Abra a GUI como usuário comum.
 
 A 0.5.0 continua marcada como prévia: a validação real de voz/Go Live, Wayland e múltiplos desktops ainda está pendente. Builds Linux usam glibc 2.35 e OpenSSL estático; AppImage permanece em Proxy leve. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
 
