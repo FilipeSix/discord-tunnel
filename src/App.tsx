@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowRight, ArrowUpRight, FileKey2, List, LoaderCircle, Power, RefreshCw, ShieldCheck, Terminal, X } from 'lucide-react';
+import { FileKey2, List, LoaderCircle, Power, RefreshCw, ShieldCheck, Terminal, X } from 'lucide-react';
 import appIcon from './assets/app-icon.png';
 import { tauriApi, type TunnelApi } from './api';
 import { LogsModal } from './components/LogsModal';
@@ -7,6 +7,7 @@ import { ModeTabs } from './components/ModeTabs';
 import { ServerListModal } from './components/ServerListModal';
 import { StatusPanel } from './components/StatusPanel';
 import { WireGuardModal } from './components/WireGuardModal';
+import { ConnectionGlobe } from './components/ConnectionGlobe';
 import type {
   AppSettings,
   DiscordInstallation,
@@ -336,7 +337,7 @@ export default function App({ api = tauriApi }: AppProps) {
   const routeBadge = isConnected ? `BR → ${tunnelState.country}` : 'Somente Discord';
 
   return (
-    <main className="app-shell">
+    <main className="app-shell" data-connection={isConnecting ? 'connecting' : tunnelState.status}>
       <header className="app-header">
         <div className="brand">
           <img className="brand-icon" src={appIcon} alt="" width="36" height="36" />
@@ -368,21 +369,23 @@ export default function App({ api = tauriApi }: AppProps) {
 
       <section className={`connection-hero connection-${tunnelState.status}`} aria-label="Controle da conexão">
         <div className="hero-heading">
-          <span className="connection-glyph" aria-hidden="true"><ArrowUpRight size={22} strokeWidth={1.6} /></span>
           <div>
             <h2>{isConnecting ? 'Preparando sua conexão' : isConnected ? 'Conexão ativa' : tunnelState.status === 'error' ? 'Vamos tentar de novo' : 'Pronto para conectar'}</h2>
             <p>{isConnecting ? 'Buscando uma rota disponível para o Discord.' : isConnected ? 'O túnel está pronto para o Discord.' : 'Escolha um destino e inicie seu túnel.'}</p>
           </div>
         </div>
+        <div className="connection-stage">
+        <ConnectionGlobe />
+        <div className="connection-orbits" aria-hidden="true"><span /><span /><span /></div>
         <button
           type="button"
           className={`power-btn ${isConnected ? 'power-on' : ''} ${isConnecting ? 'power-busy' : ''}`}
           disabled={isConnecting}
           onClick={() => (isConnected ? handleDisconnect() : handleConnect(false))}
         >
-          <span>{isConnecting ? <LoaderCircle className="spin" size={17} /> : <Power size={17} />}<span>{isConnecting ? 'Conectando...' : isConnected ? 'Desconectar' : 'Conectar'}</span></span>
-          {!isConnecting && <ArrowRight size={17} aria-hidden="true" />}
+          <span>{isConnecting ? <LoaderCircle className="spin" size={29} aria-hidden="true" /> : <Power size={29} strokeWidth={1.7} aria-hidden="true" />}<span>{isConnecting ? 'Conectando...' : isConnected ? 'Desconectar' : 'Conectar'}</span></span>
         </button>
+        </div>
         {isConnecting ? <button type="button" className="cancel-link" onClick={() => void handleDisconnect()}>Cancelar conexão</button> : <p className="hero-footnote"><ShieldCheck size={13} /> Roteamento dedicado ao Discord.</p>}
       </section>
 
