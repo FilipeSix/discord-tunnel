@@ -1917,7 +1917,15 @@ mod tests {
             dir.path().into(),
             Arc::new(|_| {}),
         );
-        tokio::time::sleep(Duration::from_millis(2500)).await;
+        // Windows may take >500 ms to reject a closed loopback SOCKS socket.
+        // Wait for the observable first health result instead of a scheduler race.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while manager.health().await.status != "degraded" {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("health check did not report the dead tunnel");
         assert_eq!(manager.health().await.status, "degraded");
         assert_eq!(manager.health().await.consecutive_failures, 1);
         assert!(matches!(
