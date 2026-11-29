@@ -19,8 +19,15 @@ pacman -Qkk discord-tunnel-bin
 for binary in /usr/bin/discord-tunnel /usr/lib/discord-tunnel/tun-helper; do
   ldd -r "$binary" > /tmp/discord-tunnel-ldd.log 2>&1
   cat /tmp/discord-tunnel-ldd.log
-  ! grep -E 'not found|undefined symbol' /tmp/discord-tunnel-ldd.log
-  ! grep -E 'lib(ssl|crypto)\.so' /tmp/discord-tunnel-ldd.log
+  if grep -E 'not found|undefined symbol' /tmp/discord-tunnel-ldd.log; then
+    echo 'Unresolved Arch runtime dependency.' >&2; exit 1
+  fi
+  # GTK/WebKit can depend on the distro's crypto library. The app/helper must
+  # not directly require libssl/libcrypto for their own vendored native TLS.
+  readelf -d "$binary" > /tmp/discord-tunnel-dynamic.log
+  if grep -E 'NEEDED.*lib(ssl|crypto)\.so' /tmp/discord-tunnel-dynamic.log; then
+    echo 'Unexpected dynamic TLS dependency.' >&2; exit 1
+  fi
 done
 install -m644 "$package" /output/
 (cd /output && sha256sum -- *.pkg.tar.zst > SHA256SUMS-arch-x64.txt)

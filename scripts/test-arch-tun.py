@@ -83,6 +83,13 @@ for mode in ('stop', 'gui-crash', 'engine-crash'):
         config = json.loads(config_path.read_text())
         assert config['inbounds'][0]['include_uid'] == [1000]
         assert config['route']['find_process'] is True
+        route_rules = config['route']['rules']
+        rejection = next(i for i, rule in enumerate(route_rules)
+                         if rule.get('inbound') == ['probe-in']
+                         and rule.get('ip_is_private') is True and rule.get('action') == 'reject')
+        routing = next(i for i, rule in enumerate(route_rules)
+                       if rule.get('inbound') == ['probe-in'] and rule.get('outbound') == 'tunnel-out')
+        assert rejection < routing
         child_pids = Path(f'/proc/{helper.pid}/task/{helper.pid}/children').read_text().split()
         engines = [int(pid) for pid in child_pids
                    if Path(f'/proc/{pid}/exe').resolve() == sidecar_path.resolve()]
@@ -94,17 +101,33 @@ for mode in ('stop', 'gui-crash', 'engine-crash'):
         with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
             sock.sendall(bytes([5, 1, 0]))
             assert sock.recv(2) == bytes([5, 255]), 'Unauthenticated probe accepted'
-        with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
+        # SOCKS may optimistically acknowledge a request before routing it.
+        # Use a listening destination and verify no real connection reaches it.
+        with socket.socket() as destination, socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
+            destination.bind(('127.0.0.1', 0))
+            destination.listen(1)
+            destination.settimeout(.5)
+            target_port = destination.getsockname()[1]
             sock.sendall(bytes([5, 1, 2]))
             assert sock.recv(2) == bytes([5, 2])
             user, pw = b'probe', password.encode()
             sock.sendall(bytes([1, len(user)]) + user + bytes([len(pw)]) + pw)
             assert sock.recv(2) == bytes([1, 0])
-            sock.sendall(bytes([5, 1, 0, 1, 127, 0, 0, 1, 0, 9]))
+            sock.sendall(bytes([5, 1, 0, 1, 127, 0, 0, 1]) + target_port.to_bytes(2, 'big'))
             try:
                 reply = sock.recv(10)
-                assert not reply or reply[1] != 0, 'Authenticated probe pivoted to loopback'
+                if reply and reply[1] == 0:
+                    sock.sendall(b'ARCH_PRIVATE_DESTINATION_TEST')
+                    # The route rejection closes the data stream, despite the
+                    # optimistic SOCKS handshake response.
+                    assert sock.recv(1) == b'', 'Private destination stream remained usable'
             except ConnectionResetError:
+                pass
+            try:
+                connection, _ = destination.accept()
+                connection.close()
+                raise AssertionError('Authenticated probe connected to a private destination')
+            except socket.timeout:
                 pass
         assert helper.poll() is None
         if mode == 'gui-crash':
