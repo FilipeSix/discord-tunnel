@@ -85,7 +85,9 @@ jobs:
           sudo install -m755 src-tauri/target/linux-package/sing-box /usr/lib/discord-tunnel/sing-box
           sudo unshare --net --mount --fork env DISCORD_TUNNEL_ISOLATED_TEST=1 "$testbin" tun_helper::tests::isolated_tun_cleanup_after_stop_and_sidecar_crash --ignored --exact --nocapture
       - name: Build AppImage, Debian and RPM packages
-        run: pnpm tauri build --bundles appimage,deb,rpm -- --locked
+        run: |
+          pnpm tauri build --bundles appimage,deb -- --locked
+          bash scripts/package-linux-rpm.sh
       - name: Verify ABI and vendored TLS
         run: |
           ! readelf -d src-tauri/target/release/discord-tunnel | grep -E 'NEEDED.*lib(ssl|crypto)\.so'

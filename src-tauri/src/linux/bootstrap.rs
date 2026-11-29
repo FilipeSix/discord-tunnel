@@ -10,3 +10,21 @@ pub fn initialize() {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
     }
 }
+
+/// libappindicator-sys loads these at runtime. Check first so a missing optional
+/// desktop library cannot panic inside the tray backend before its Result exists.
+pub fn tray_library_available() -> bool {
+    for library in [
+        b"libayatana-appindicator3.so.1\0".as_slice(),
+        b"libappindicator3.so.1\0".as_slice(),
+    ] {
+        unsafe {
+            let handle = libc::dlopen(library.as_ptr().cast(), libc::RTLD_NOW | libc::RTLD_LOCAL);
+            if !handle.is_null() {
+                libc::dlclose(handle);
+                return true;
+            }
+        }
+    }
+    false
+}

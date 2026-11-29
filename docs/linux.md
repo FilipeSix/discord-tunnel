@@ -71,17 +71,15 @@ Sem bandeja disponível, a janela permanece visível e fechar encerra o app. Aut
 No Arch:
 
 ```bash
-sudo pacman -S --needed base-devel curl file webkit2gtk-4.1 libayatana-appindicator librsvg patchelf polkit iproute2
+sudo pacman -S --needed base-devel curl file webkit2gtk-4.1 libayatana-appindicator librsvg patchelf polkit iproute2 dpkg rpm-tools
 pnpm install --frozen-lockfile
 bash scripts/download-sidecars-linux.sh
 pnpm tauri dev
-# Para os pacotes, compile o frontend antes de preparar o helper:
-pnpm build
-bash scripts/stage-linux-helper.sh
-pnpm tauri build --bundles appimage,deb,rpm -- --locked
+# Gera AppImage, .deb e RPM com dependências compatíveis entre distros:
+pnpm bundle:linux
 ```
 
-OpenSSL vendored exige compilador C, make e Perl. O downloader escolhe a arquitetura nativa e verifica SHA-256 pinado de sing-box 1.14.6. Para testes com perfis, execute a suíte dentro de uma sessão D-Bus com chaveiro de teste, como faz `.github/workflows/linux.yml`.
+O comando `pnpm bundle:linux` empacota o RPM a partir do mesmo payload do .deb com rpmbuild. Ele evita a dependência exclusiva de bandeja que o empacotador padrão do Tauri adiciona conforme a máquina de build; o RPM recomenda Ayatana ou AppIndicator e o app mantém a janela quando a biblioteca de bandeja não existe. Use esse comando para distribuição Linux, em vez do bundle RPM padrão do Tauri. Os binários e hashes do sidecar são preservados sem strip/relink. OpenSSL vendored exige compilador C, make e Perl. O downloader escolhe a arquitetura nativa e verifica SHA-256 pinado de sing-box 1.14.6. Para testes com perfis, execute a suíte dentro de uma sessão D-Bus com chaveiro de teste, como faz `.github/workflows/linux.yml`.
 
 O workflow de release combina instaladores Windows e pacotes Linux, verifica/consolida hashes e atesta todos os arquivos publicados. Builds têm `contents: read`; apenas o job final de publicação recebe escrita.
 

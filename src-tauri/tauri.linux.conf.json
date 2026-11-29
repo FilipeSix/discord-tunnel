@@ -6,7 +6,7 @@
     "shortDescription": "Uma rota dedicada ao Discord",
     "linux": {
       "deb": {
-        "depends": ["policykit-1"],
+        "depends": ["pkexec | policykit-1", "iproute2", "libxdo3"],
         "files": {
           "/usr/lib/discord-tunnel/tun-helper": "target/linux-package/tun-helper",
           "/usr/lib/discord-tunnel/sing-box": "target/linux-package/sing-box",
@@ -14,7 +14,8 @@
         }
       },
       "rpm": {
-        "depends": ["polkit", "(libayatana-appindicator3.so.1()(64bit) or libappindicator3.so.1()(64bit))"],
+        "depends": ["polkit", "/usr/sbin/ip"],
+        "recommends": ["(libayatana-appindicator3.so.1()(64bit) or libappindicator3.so.1()(64bit))"],
         "files": {
           "/usr/lib/discord-tunnel/tun-helper": "target/linux-package/tun-helper",
           "/usr/lib/discord-tunnel/sing-box": "target/linux-package/sing-box",

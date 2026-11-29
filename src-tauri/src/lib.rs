@@ -885,7 +885,11 @@ pub fn run() {
             if let Some(icon) = app.default_window_icon() {
                 tray_builder = tray_builder.icon(icon.clone());
             }
-            let tray_available = tray_builder.build(app).is_ok();
+            #[cfg(target_os = "linux")]
+            let tray_library_available = linux_bootstrap::tray_library_available();
+            #[cfg(not(target_os = "linux"))]
+            let tray_library_available = true;
+            let tray_available = tray_library_available && tray_builder.build(app).is_ok();
             app.manage(TrayAvailable(tray_available));
             if start_minimized && tray_available {
                 if let Some(window) = app.get_webview_window("main") {
