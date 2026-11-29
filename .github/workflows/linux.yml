@@ -117,6 +117,15 @@ jobs:
               destination=$(dirname "$destination")
             done
           done
+          # Refuse a later unsafe destination before copying any GUI file.
+          sudo chmod g+w /usr/share/polkit-1/actions
+          set +e
+          sudo bash "$installer"
+          preflight_status=$?
+          set -e
+          sudo chmod g-w /usr/share/polkit-1/actions
+          test "$preflight_status" != 0
+          test ! -e /usr/local/bin/discord-tunnel
           sudo bash "$installer"
           test -x /usr/local/bin/discord-tunnel
           cmp /usr/local/bin/discord-tunnel-sing-box /usr/lib/discord-tunnel/sing-box

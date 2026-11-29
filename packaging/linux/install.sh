@@ -38,6 +38,12 @@ copy_file() {
   install -d -o root -g root -m755 "$(dirname -- "$target")"
   install -T -o root -g root -m"$mode" -- "$source" "$target"
 }
+# Preflight every destination before copying the first executable. A later
+# policy/icon permission error must not leave a partially upgraded application.
+for target in /usr/local/bin/discord-tunnel /usr/local/bin/discord-tunnel-sing-box /usr/lib/discord-tunnel/tun-helper /usr/lib/discord-tunnel/sing-box /usr/share/polkit-1/actions/com.discordtunnel.desktop.tun.policy /usr/local/share/icons/hicolor/256x256/apps/com.discordtunnel.desktop.png /usr/local/share/applications/com.discordtunnel.desktop.desktop; do
+  trusted_dir "$(dirname -- "$target")" || { echo "Diretório de destino inseguro: $target" >&2; exit 1; }
+  [[ ! -L $target ]] || { echo "Destino não pode ser um link: $target" >&2; exit 1; }
+done
 copy_file bin/discord-tunnel /usr/local/bin/discord-tunnel 755
 copy_file lib/sing-box /usr/local/bin/discord-tunnel-sing-box 755
 copy_file lib/tun-helper /usr/lib/discord-tunnel/tun-helper 755
