@@ -2,13 +2,22 @@
 
 [Histórico completo do projeto: mudanças, versões, testes e pendências](docs/historico-completo-do-projeto.md).
 
-## Desenvolvimento atual (0.5.0 — prévia Linux)
+## Downloads atuais (prévias 0.5.0)
 
-A versão publicada para Windows é a 0.4.1. A prévia 0.5.0 acrescenta suporte Linux x64/ARM64, descoberta de Discord nativo/Flatpak/Snap, Secret Service por D-Bus e TUN com helper Polkit em pacotes nativos. Builds usam glibc 2.35 e OpenSSL estático no Linux. AppImage permanece em Proxy leve. A validação real em múltiplas distros, voz e Go Live ainda está pendente. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
+Windows e Linux têm releases separadas, com instaladores individuais e `SHA256SUMS.txt` em cada uma.
 
-Para Arch e derivados x86_64, já há [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst), instalável com `sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst`. Depois, abra `discord-tunnel` como usuário comum.
+| Plataforma | Downloads |
+| --- | --- |
+| Windows 10/11 x64 | [Instalador .exe](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.1/discord-tunnel-0.5.0-windows-x86_64-setup.exe) · [MSI](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-windows-preview.1/discord-tunnel-0.5.0-windows-x86_64.msi) · [Release Windows](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-windows-preview.1) |
+| Linux x86_64 e ARM64 | [Release Linux](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.2) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman |
 
-As mudanças de desenvolvimento posteriores à primeira prévia incluem seletor manual do Discord, perfis somente nesta sessão e novos formatos de pacote. Consulte [a continuidade da 0.5.0](docs/continuidade-0.5.0.md); os downloads da preview.1 mantêm os binários originais até uma nova release.
+São os mesmos binários da [execução aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46288850805), sem recompilação nesta publicação. Os nomes de download foram simplificados e os hashes conferidos. As releases anteriores continuam disponíveis.
+
+As prévias incluem seleção com três amostras por servidor e comparação de rotas pelo túnel, comparação de perfis WireGuard, aviso de lentidão persistente, seletor manual do Discord e perfis somente nesta sessão. Veja [medições e limites](docs/latency-selection.md) e [continuidade da 0.5.0](docs/continuidade-0.5.0.md).
+
+Para Arch e derivados x86_64, baixe o [pacote nativo .pkg.tar.zst com suporte TUN](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.2/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e instale com `sudo pacman -U ./discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst`. Há também pacote aarch64 na release; seu payload foi verificado, sem certificação de desktop Arch ARM real. Abra a GUI como usuário comum.
+
+A 0.5.0 continua marcada como prévia: a validação real de voz/Go Live, Wayland e múltiplos desktops ainda está pendente. Builds Linux usam glibc 2.35 e OpenSSL estático; AppImage permanece em Proxy leve. Consulte [instalação e limitações Linux](docs/linux.md) e [matriz de aceitação](docs/linux-validation.md).
 
 ## Recursos da base 0.4.1
 

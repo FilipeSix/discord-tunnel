@@ -2,7 +2,7 @@
 
 O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x86_64 e aarch64, chaveiro por D-Bus e helper TUN via Polkit. A compatibilidade real de voz, Go Live e dos desktops abaixo continua sujeita à matriz de validação; geração de pacote e testes automatizados não significam certificação em todas as distros.
 
-[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) — AppImage, .deb e .rpm para x64/ARM64 e pacote nativo Arch x86_64, com SHA256SUMS.txt.
+[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.2) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman para x64/ARM64, com SHA256SUMS.txt.
 
 ## Escolha do pacote
 
@@ -10,7 +10,7 @@ O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x8
 | --- | --- | --- |
 | Ubuntu 22.04+, Debian 12+, Mint 21+, Pop!_OS 22.04+ | `.deb` | Helper instalado pelo pacote + Polkit |
 | Fedora, Nobara, openSUSE | `.rpm` | Helper instalado pelo pacote + Polkit |
-| Arch, Manjaro, EndeavourOS, CachyOS x86_64 | `.pkg.tar.zst` com pacman | Helper instalado pelo pacote + Polkit |
+| Arch, Manjaro, EndeavourOS, CachyOS x86_64/aarch64 | `.pkg.tar.zst` com pacman | Helper instalado pelo pacote + Polkit |
 | Outros desktops compatíveis | `.AppImage` | Proxy leve; TUN requer pacote nativo |
 | NixOS, Gentoo, sistemas imutáveis | AppImage ou integração nativa da distro | AppImage em Proxy; helper exige instalação root protegida |
 
@@ -29,22 +29,22 @@ sudo apt install ./discord-tunnel_0.5.0_amd64.deb
 # openSUSE: sudo zypper install ./arquivo.rpm
 ```
 
-O nome exato depende da arquitetura; use o arquivo correspondente da release. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` já têm os hashes reais da prévia e foram usadas no makepkg. A publicação no servidor AUR ainda não foi feita. O pacote pacman publicado e validado neste momento é x86_64.
+O nome exato depende da arquitetura; use o arquivo correspondente da release. Há pacotes pacman x86_64 e aarch64 na prévia 2. O x86_64 foi instalado e testado no Arch; no aarch64 foram verificados metadados, permissões e payload, sem teste de desktop Arch ARM real. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` continuam fixadas nos hashes da preview.1; não houve publicação no servidor AUR.
 
 
 ### Arch, Manjaro, EndeavourOS e CachyOS
 
-Baixe [discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. No diretório dos downloads:
+Baixe [discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.2/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. Em ARM64, escolha `discord-tunnel-bin-0.5.0-2-aarch64.pkg.tar.zst` na mesma release. No diretório dos downloads:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS.txt
-sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst
+sudo pacman -U ./discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst
 discord-tunnel
 ```
 
 O pacman instala as dependências e registra os arquivos do app. A GUI abre sem sudo; para TUN, selecione TUN Completo e autorize a solicitação Polkit do desktop. O pacote inclui `/usr/lib/discord-tunnel/tun-helper`, o sing-box verificado e a política Polkit, sem serviço root permanente. Sessões mínimas precisam de um agente Polkit ativo. WireGuard também exige um chaveiro Secret Service desbloqueado.
 
-Não é necessário compilar nem usar um helper AUR para instalar esse arquivo. Para reproduzir o pacote a partir da receita, use `makepkg` na pasta `packaging/aur` como usuário comum. Não há pacote publicado no servidor AUR ainda.
+Não é necessário compilar nem usar um helper AUR para instalar esses arquivos. Os pacotes da prévia 2 foram produzidos a partir dos .deb aprovados pelo script `scripts/package-arch-from-debs.sh`. A receita AUR preservada em `packaging/aur` ainda se refere à preview.1; não há pacote publicado no servidor AUR.
 
 ### AppImage e FUSE
 
@@ -61,13 +61,13 @@ A descoberta inclui binários reais de Discord/PTB/Canary e Vesktop em `/usr/lib
 
 Flatpak aceita somente `com.discordapp.Discord`, `com.discordapp.DiscordCanary` e `dev.vencord.Vesktop`, com execução por argv (`flatpak run`) e encerramento pelo ID exato. Snap usa `/snap/bin/discord`. Não existe `sh -c` nem encerramento por nome genérico. Processos nativos precisam corresponder ao caminho e ao UID da sessão.
 
-Proxy leve envia flags Chromium de proxy SOCKS e resolução remota de DNS. Ele não garante voz/transmissão UDP pelo túnel. TUN usa regras de processo/caminho no sing-box e precisa de validação de mídia nas instalações alvo, inclusive Flatpak/Snap. Launchers incomuns podem exigir que o Discord seja fechado manualmente; na versão de desenvolvimento, Preferências permite escolher o binário nativo manualmente. Scripts/atalhos não são aceitos pelo seletor. A prévia publicada anteriormente mantém seu comportamento original.
+Proxy leve envia flags Chromium de proxy SOCKS e resolução remota de DNS. Ele não garante voz/transmissão UDP pelo túnel. TUN usa regras de processo/caminho no sing-box e precisa de validação de mídia nas instalações alvo, inclusive Flatpak/Snap. Launchers incomuns podem exigir que o Discord seja fechado manualmente; na prévia Linux 2, Preferências permite escolher o binário nativo manualmente. Scripts/atalhos não são aceitos pelo seletor. A prévia publicada anteriormente mantém seu comportamento original.
 
 ## Chaveiro
 
 Perfis WireGuard usam Secret Service nativo por D-Bus com sessão criptografada DH. Não é necessário `secret-tool`/`libsecret-tools`. Ative e desbloqueie GNOME Keyring, KWallet com serviço `org.freedesktop.secrets`, ou KeePassXC com integração Secret Service. Um desktop Sway/Hyprland mínimo pode não ter nenhum deles ativo.
 
-Sem um chaveiro disponível, a importação falha com uma explicação; o app não grava a chave em texto plano. `settings.json` contém referências aleatórias. A codificação dos itens da prévia anterior é preservada. Perfis DPAPI do Windows precisam ser importados novamente no Linux. Na versão de desenvolvimento, é possível optar explicitamente por usar o perfil somente nesta sessão, sem chaveiro nem persistência do perfil. Consulte [a continuidade da 0.5.0](continuidade-0.5.0.md); esse recurso requer um build posterior à preview.1.
+Sem um chaveiro disponível, a importação falha com uma explicação; o app não grava a chave em texto plano. `settings.json` contém referências aleatórias. A codificação dos itens da prévia anterior é preservada. Perfis DPAPI do Windows precisam ser importados novamente no Linux. Na prévia Linux 2, é possível optar explicitamente por usar o perfil somente nesta sessão, sem chaveiro nem persistência do perfil. Consulte [a continuidade da 0.5.0](continuidade-0.5.0.md); os downloads da prévia 2 já incluem esse recurso.
 
 ## Segurança e ciclo de vida do TUN
 
