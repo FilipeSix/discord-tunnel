@@ -4,14 +4,32 @@ Não marcar testes de desktop/mídia como aprovados apenas porque o build passou
 
 ## Automatizados
 
-- [ ] TypeScript, testes React, cargo fmt.
-- [ ] Rust Windows + instaladores NSIS/MSI.
-- [ ] Rust Linux x64 e ARM64 com Secret Service real isolado.
-- [ ] sing-box check em OpenVPN/WireGuard, Proxy/TUN, nos dois sistemas.
-- [ ] ABI glibc <= 2.35 e ausência de libssl/libcrypto dinâmicas.
-- [ ] Conteúdo .deb/.rpm, política Polkit e hashes de artefatos.
-- [ ] Startup AppImage com Xvfb (não certifica Wayland nem interação gráfica).
-- [ ] TUN em namespace isolado: STOP, morte da GUI/sidecar e ausência de rotas órfãs.
+- [x] TypeScript, testes React, cargo fmt.
+- [x] Rust Windows + instaladores NSIS/MSI.
+- [x] Rust Linux x64 e ARM64 com Secret Service real isolado.
+- [x] sing-box check em OpenVPN/WireGuard, Proxy/TUN, nos dois sistemas.
+- [x] ABI glibc <= 2.35 e ausência de libssl/libcrypto dinâmicas.
+- [x] Conteúdo .deb/.rpm, política Polkit e hashes de artefatos.
+- [x] Startup AppImage com Xvfb (não certifica Wayland nem interação gráfica).
+- [x] TUN em namespace isolado: STOP, morte da GUI/sidecar e ausência de rotas órfãs.
+
+
+Validação automatizada aprovada no commit `f456b8140381e3a524922e59d002e55abe45a9e0`: [execução completa](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422).
+
+| Verificação | Resultado |
+| --- | --- |
+| React / TypeScript / Vite / Rust fmt | 19 testes React aprovados; demais checks aprovados |
+| Rust Windows | 55 aprovados; 2 testes de rede ignorados |
+| Rust Linux x64 e ARM64 | 55 aprovados por arquitetura; 3 testes especiais ignorados na suíte principal |
+| Testes especiais Linux executados separadamente | TLS VPNGate real e TUN elevado em namespace isolado aprovados nas duas arquiteturas |
+| TUN isolado | Autenticação obrigatória, parada por pipe, morte da GUI, queda do motor, UID e limpeza aprovados |
+| Distribuição | AppImage, .deb e .rpm gerados nas duas arquiteturas; NSIS e MSI gerados no Windows |
+| RPM | Sem dependência exclusiva de Ayatana; executáveis com hash preservado e proprietário root |
+| Abertura | React confirmou carregamento no AppImage sob Xvfb; não é teste de Wayland |
+
+Downloads do CI: [x86_64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307082164) e [ARM64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307092009). Cada ZIP contém AppImage, .deb, .rpm e manifesto SHA-256; os artefatos têm a retenção do GitHub Actions.
+
+O E2E externo de conexão Quick com um servidor VPNGate público continua ignorado. A publicação por tag, a execução da attestation na release e a publicação no AUR ainda não foram feitas; o workflow e o template estão preparados. O template AUR exige os hashes reais da release final, sem `SKIP`.
 
 ## Desktop real — pendente
 
