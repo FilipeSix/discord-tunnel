@@ -29,7 +29,7 @@ Validação automatizada aprovada no commit `f456b8140381e3a524922e59d002e55abe4
 
 Downloads do CI: [x86_64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307082164) e [ARM64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307092009). Cada ZIP contém AppImage, .deb, .rpm e manifesto SHA-256; os artefatos têm a retenção do GitHub Actions.
 
-O E2E externo de conexão Quick com um servidor VPNGate público continua ignorado. A publicação por tag, a execução da attestation na release e a publicação no AUR ainda não foram feitas; o workflow e o template estão preparados. O template AUR exige os hashes reais da release final, sem `SKIP`.
+O E2E externo de conexão Quick com um servidor VPNGate público continua ignorado. A [prévia Linux v0.5.0-linux-preview.1](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) foi publicada com seis pacotes, SHA256SUMS.txt e [attestation da preparação/publicação](https://github.com/FilipeSix/discord-tunnel/attestations/73673495). A [publicação foi aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46254990586), reutilizando os bytes do build verificado sem recompilação. A release final conjunta 0.5.0 e a publicação no AUR continuam pendentes; o workflow e o template estão preparados. O template AUR exige os hashes reais da release final, sem `SKIP`.
 
 ## Desktop real — pendente
 

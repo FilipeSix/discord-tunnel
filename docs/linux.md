@@ -2,6 +2,8 @@
 
 O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x86_64 e aarch64, chaveiro por D-Bus e helper TUN via Polkit. A compatibilidade real de voz, Go Live e dos desktops abaixo continua sujeita à matriz de validação; geração de pacote e testes automatizados não significam certificação em todas as distros.
 
+[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) — AppImage, .deb e .rpm para x64/ARM64, com SHA256SUMS.txt.
+
 ## Escolha do pacote
 
 | Sistema | Formato | TUN |
