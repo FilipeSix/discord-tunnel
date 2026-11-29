@@ -755,5 +755,89 @@ mod tests {
                 .unwrap();
             assert!(!links.success(), "orphan TUN interface");
         }
+        // Exercise the installed helper's stdin control channel and GUI pidfd.
+        // Polkit authorization itself remains a desktop acceptance test.
+        use std::os::unix::process::CommandExt;
+        for gui_crash in [false, true] {
+            let mut gui = Command::new("/usr/bin/sleep")
+                .arg("60")
+                .uid(1001)
+                .gid(1001)
+                .spawn()
+                .unwrap();
+            let mut helper = Command::new(HELPER)
+                .arg("--tun-helper")
+                .env_clear()
+                .env("PKEXEC_UID", "1001")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .unwrap();
+            let config = PathBuf::from(format!(
+                "/run/discord-tunnel/config-tun-{}.json",
+                helper.id()
+            ));
+            let envelope = Envelope {
+                gui_pid: gui.id(),
+                token: "0123456789abcdef0123456789abcdef".into(),
+                request: TunHelperRequest {
+                    endpoint: TunEndpointPayload::WireGuard { wg: wg.clone() },
+                    resolved_peer_ip: "1.1.1.1".into(),
+                    probe: probe.clone(),
+                },
+            };
+            let mut control = helper.stdin.take().unwrap();
+            serde_json::to_writer(&mut control, &envelope).unwrap();
+            control.write_all(b"\n").unwrap();
+            let mut ready = false;
+            for _ in 0..100 {
+                if helper.try_wait().unwrap().is_some() {
+                    break;
+                }
+                if std::net::TcpStream::connect(("127.0.0.1", probe.port)).is_ok() {
+                    ready = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(ready, "Installed helper did not start");
+            let stored = fs::read_to_string(&config).unwrap();
+            let parsed: serde_json::Value = serde_json::from_str(&stored).unwrap();
+            assert_eq!(
+                parsed["inbounds"][0]["include_uid"],
+                serde_json::json!([1001])
+            );
+            assert_eq!(fs::metadata(&config).unwrap().mode() & 0o777, 0o600);
+            let cmdline = fs::read(format!("/proc/{}/cmdline", helper.id())).unwrap();
+            assert!(!String::from_utf8_lossy(&cmdline).contains(&envelope.token));
+            assert!(!String::from_utf8_lossy(&cmdline).contains(&probe.password));
+            if gui_crash {
+                gui.kill().unwrap();
+                gui.wait().unwrap();
+            } else {
+                control.write_all(b"STOP\n").unwrap();
+            }
+            drop(control);
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while helper.try_wait().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            assert!(helper.try_wait().unwrap().is_some(), "Helper did not stop");
+            if !gui_crash {
+                let _ = gui.kill();
+                let _ = gui.wait();
+            }
+            assert!(!config.exists(), "Private config was not removed");
+            assert!(!Path::new("/run/discord-tunnel/singbox-tun.log").exists());
+            RoutingGuard::reserve().expect("orphan policy rules");
+            assert!(!Command::new(&ip)
+                .args(["link", "show", "dev", "discord-tun"])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success());
+        }
     }
 }
