@@ -2,9 +2,9 @@
 
 O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x86_64 e aarch64, chaveiro por D-Bus e helper TUN via Polkit. A compatibilidade real de voz, Go Live e dos desktops abaixo continua sujeita à matriz de validação; geração de pacote e testes automatizados não significam certificação em todas as distros.
 
-[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.3) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman para x64/ARM64, com SHA256SUMS.txt.
+[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.4) — AppImage, .deb, .rpm, .tar.gz com install.sh e pacman para x64/ARM64, com SHA256SUMS.txt.
 
-A prévia Linux 3 inclui o novo visual compartilhado com o Windows, sem mudanças no túnel. Se já instalou outra prévia 0.5.0, feche o app e reinstale o pacote; no Debian/Ubuntu, use `sudo apt install --reinstall ./discord-tunnel_0.5.0_amd64.deb` (ajuste a arquitetura).
+A prévia Linux 4 mantém o novo visual e corrige a conexão inicial: aguarda até 40 segundos pela prontidão do endpoint e tenta até três servidores Quick após falhas de resolução/verificação, somente depois de confirmar o encerramento da tentativa anterior. Cancelar ou negar Polkit interrompe a operação. Consulte [detalhes e limites](tun-connection-retries.md). Se já instalou outra prévia 0.5.0, feche o app e reinstale o pacote; no Debian/Ubuntu, use `sudo apt install --reinstall ./discord-tunnel_0.5.0_amd64.deb` (ajuste a arquitetura).
 
 ## Escolha do pacote
 
@@ -31,12 +31,12 @@ sudo apt install ./discord-tunnel_0.5.0_amd64.deb
 # openSUSE: sudo zypper install ./arquivo.rpm
 ```
 
-O nome exato depende da arquitetura; use o arquivo correspondente da release. Há pacotes pacman x86_64 e aarch64 na prévia 3. O x86_64 foi instalado e testado no Arch; no aarch64 foram verificados metadados, permissões e payload, sem teste de desktop Arch ARM real. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` continuam fixadas nos hashes da preview.1; não houve publicação no servidor AUR.
+O nome exato depende da arquitetura; use o arquivo correspondente da release. Há pacotes pacman x86_64 e aarch64 na prévia 4. O x86_64 foi instalado e testado no Arch; no aarch64 foram verificados metadados, permissões e payload, sem teste de desktop Arch ARM real. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` continuam fixadas nos hashes da preview.1; não houve publicação no servidor AUR.
 
 
 ### Arch, Manjaro, EndeavourOS e CachyOS
 
-Baixe [discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.3/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. Em ARM64, escolha `discord-tunnel-bin-0.5.0-2-aarch64.pkg.tar.zst` na mesma release. No diretório dos downloads:
+Baixe [discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.4/discord-tunnel-bin-0.5.0-2-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. Em ARM64, escolha `discord-tunnel-bin-0.5.0-2-aarch64.pkg.tar.zst` na mesma release. No diretório dos downloads:
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS.txt
@@ -46,7 +46,7 @@ discord-tunnel
 
 O pacman instala as dependências e registra os arquivos do app. A GUI abre sem sudo; para TUN, selecione TUN Completo e autorize a solicitação Polkit do desktop. O pacote inclui `/usr/lib/discord-tunnel/tun-helper`, o sing-box verificado e a política Polkit, sem serviço root permanente. Sessões mínimas precisam de um agente Polkit ativo. WireGuard também exige um chaveiro Secret Service desbloqueado.
 
-Não é necessário compilar nem usar um helper AUR para instalar esses arquivos. Os pacotes da prévia 3 foram produzidos a partir dos .deb aprovados pelo script `scripts/package-arch-from-debs.sh`. A receita AUR preservada em `packaging/aur` ainda se refere à preview.1; não há pacote publicado no servidor AUR.
+Não é necessário compilar nem usar um helper AUR para instalar esses arquivos. Os pacotes da prévia 4 foram produzidos a partir dos .deb aprovados pelo script `scripts/package-arch-from-debs.sh`. A receita AUR preservada em `packaging/aur` ainda se refere à preview.1; não há pacote publicado no servidor AUR.
 
 ### AppImage e FUSE
 
@@ -102,4 +102,4 @@ O comando `pnpm bundle:linux` empacota o RPM a partir do mesmo payload do .deb c
 
 O workflow de release combina instaladores Windows e pacotes Linux, verifica/consolida hashes e atesta todos os arquivos publicados. Builds têm `contents: read`; apenas o job final de publicação recebe escrita.
 
-Veja [a matriz de aceitação](linux-validation.md) para os testes ainda necessários. Voz/Go Live por dez minutos, duas distros e Wayland precisam de desktop/rede reais e não são substituídos pelo Xvfb do CI.
+O usuário relatou voz e tela funcionando por 30 minutos no Arch Linux. Desktop, formato de instalação do Discord e transporte de cada teste não foram especificados. Veja [a matriz de aceitação](linux-validation.md) para os demais cenários e para confirmar a nova correção de conexão; duas distros e Wayland ainda exigem registros de desktop/rede reais.
