@@ -2,7 +2,7 @@
 
 O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x86_64 e aarch64, chaveiro por D-Bus e helper TUN via Polkit. A compatibilidade real de voz, Go Live e dos desktops abaixo continua sujeita à matriz de validação; geração de pacote e testes automatizados não significam certificação em todas as distros.
 
-[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) — AppImage, .deb e .rpm para x64/ARM64, com SHA256SUMS.txt.
+[Baixar a prévia Linux publicada](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) — AppImage, .deb e .rpm para x64/ARM64 e pacote nativo Arch x86_64, com SHA256SUMS.txt.
 
 ## Escolha do pacote
 
@@ -10,7 +10,7 @@ O mesmo código atende Windows e Linux. Esta versão acrescenta pacotes Linux x8
 | --- | --- | --- |
 | Ubuntu 22.04+, Debian 12+, Mint 21+, Pop!_OS 22.04+ | `.deb` | Helper instalado pelo pacote + Polkit |
 | Fedora, Nobara, openSUSE | `.rpm` | Helper instalado pelo pacote + Polkit |
-| Arch, Manjaro, EndeavourOS, CachyOS | Template `packaging/aur/PKGBUILD` | Helper instalado pelo pacote + Polkit |
+| Arch, Manjaro, EndeavourOS, CachyOS x86_64 | `.pkg.tar.zst` com pacman | Helper instalado pelo pacote + Polkit |
 | Outros desktops compatíveis | `.AppImage` | Proxy leve; TUN requer pacote nativo |
 | NixOS, Gentoo, sistemas imutáveis | AppImage ou integração nativa da distro | AppImage em Proxy; helper exige instalação root protegida |
 
@@ -24,18 +24,33 @@ Baixe os arquivos e `SHA256SUMS.txt` da mesma versão e confira o checksum antes
 
 ```bash
 sha256sum --check --ignore-missing SHA256SUMS.txt
-sudo apt install './Discord Tunnel_0.5.0_amd64.deb'
-# Fedora: sudo dnf install './Discord Tunnel-0.5.0-1.x86_64.rpm'
+sudo apt install ./discord-tunnel_0.5.0_amd64.deb
+# Fedora: sudo dnf install ./discord-tunnel-0.5.0-1.x86_64.rpm
 # openSUSE: sudo zypper install ./arquivo.rpm
 ```
 
-O nome exato depende da arquitetura e do bundler; use o arquivo correspondente da release. O template AUR deve ser atualizado com os hashes reais da release antes da publicação no AUR. Ele não está publicado automaticamente em aur.archlinux.org.
+O nome exato depende da arquitetura; use o arquivo correspondente da release. A receita `packaging/aur/PKGBUILD` e a `.SRCINFO` já têm os hashes reais da prévia e foram usadas no makepkg. A publicação no servidor AUR ainda não foi feita. O pacote pacman publicado e validado neste momento é x86_64.
+
+
+### Arch, Manjaro, EndeavourOS e CachyOS
+
+Baixe [discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst](https://github.com/FilipeSix/discord-tunnel/releases/download/v0.5.0-linux-preview.1/discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst) e o SHA256SUMS.txt da mesma release. No diretório dos downloads:
+
+```bash
+sha256sum --check --ignore-missing SHA256SUMS.txt
+sudo pacman -U ./discord-tunnel-bin-0.5.0-1-x86_64.pkg.tar.zst
+discord-tunnel
+```
+
+O pacman instala as dependências e registra os arquivos do app. A GUI abre sem sudo; para TUN, selecione TUN Completo e autorize a solicitação Polkit do desktop. O pacote inclui `/usr/lib/discord-tunnel/tun-helper`, o sing-box verificado e a política Polkit, sem serviço root permanente. Sessões mínimas precisam de um agente Polkit ativo. WireGuard também exige um chaveiro Secret Service desbloqueado.
+
+Não é necessário compilar nem usar um helper AUR para instalar esse arquivo. Para reproduzir o pacote a partir da receita, use `makepkg` na pasta `packaging/aur` como usuário comum. Não há pacote publicado no servidor AUR ainda.
 
 ### AppImage e FUSE
 
 ```bash
-chmod +x './Discord Tunnel_0.5.0_amd64.AppImage'
-APPIMAGE_EXTRACT_AND_RUN=1 './Discord Tunnel_0.5.0_amd64.AppImage'
+chmod +x './discord-tunnel-0.5.0-linux-x86_64.AppImage'
+APPIMAGE_EXTRACT_AND_RUN=1 './discord-tunnel-0.5.0-linux-x86_64.AppImage'
 ```
 
 `APPIMAGE_EXTRACT_AND_RUN=1` dispensa FUSE2; outra opção é instalar o pacote de compatibilidade FUSE2 da distro. O TUN fica desativado com uma explicação na interface, mesmo quando o AppImage é extraído. O modo Proxy continua disponível. Para TUN, instale `.deb`, `.rpm` ou um pacote nativo com o helper.

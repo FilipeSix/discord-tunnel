@@ -29,7 +29,22 @@ Validação automatizada aprovada no commit `f456b8140381e3a524922e59d002e55abe4
 
 Downloads do CI: [x86_64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307082164) e [ARM64](https://github.com/FilipeSix/discord-tunnel/actions/runs/46253286422/artifacts/15307092009). Cada ZIP contém AppImage, .deb, .rpm e manifesto SHA-256; os artefatos têm a retenção do GitHub Actions.
 
-O E2E externo de conexão Quick com um servidor VPNGate público continua ignorado. A [prévia Linux v0.5.0-linux-preview.1](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) foi publicada com seis pacotes, SHA256SUMS.txt e [attestation da preparação/publicação](https://github.com/FilipeSix/discord-tunnel/attestations/73673495). A [publicação foi aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46254990586), reutilizando os bytes do build verificado sem recompilação. A release final conjunta 0.5.0 e a publicação no AUR continuam pendentes; o workflow e o template estão preparados. O template AUR exige os hashes reais da release final, sem `SKIP`.
+O E2E externo de conexão Quick com um servidor VPNGate público continua ignorado. A [prévia Linux v0.5.0-linux-preview.1](https://github.com/FilipeSix/discord-tunnel/releases/tag/v0.5.0-linux-preview.1) foi publicada com seis pacotes, SHA256SUMS.txt e [attestation da preparação/publicação](https://github.com/FilipeSix/discord-tunnel/attestations/73673495). A [publicação foi aprovada](https://github.com/FilipeSix/discord-tunnel/actions/runs/46254990586), reutilizando os bytes do build verificado sem recompilação. A release final conjunta 0.5.0 e a publicação no servidor AUR continuam pendentes. O pacote nativo Arch foi acrescentado depois, conforme os testes abaixo; a receita já contém hashes reais da prévia, sem `SKIP`.
+
+
+## Pacote nativo Arch x86_64 — aprovado
+
+[Build, instalação e publicação aprovados](https://github.com/FilipeSix/discord-tunnel/actions/runs/46256283914), com makepkg num contêiner oficial Arch fixado por digest. O `.pkg.tar.zst` está na mesma prévia Linux publicada.
+
+- Metadados `.PKGINFO`, `.BUILDINFO` e `.MTREE` gerados pelo makepkg e verificados.
+- Instalação pelo pacman, dependências e integridade com `pacman -Qkk` aprovadas.
+- Executáveis idênticos aos da prévia aprovada; helper/sidecar pertencem a root, com permissões 0755, e política Polkit instalada.
+- Bibliotecas/símbolos da GUI e do helper resolvidos no Arch; TLS do app continua vendored.
+- Helper instalado testado numa rede isolada: autenticação, bloqueio real de destino privado, STOP, morte da GUI, queda do motor e remoção de interface/regras/configuração privada.
+- O teste respeita a resposta SOCKS otimista: verifica o fluxo de dados e um destino escutando, em vez de inferir acesso apenas pelo handshake.
+- Checksums e attestation adicionados à release. Nenhum binário foi recompilado ou recebeu strip.
+
+Esses testes não substituem voz/Go Live, Wayland e autenticação Polkit interativa num desktop real. O pacote nativo foi validado em x86_64; não há `.pkg.tar.zst` ARM64 publicado. A receita AUR está pronta no repositório com `.SRCINFO`, mas ainda não foi enviada ao servidor AUR.
 
 ## Desktop real — pendente
 
