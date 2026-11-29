@@ -62,6 +62,7 @@ jobs:
           pnpm typecheck
           pnpm test
           cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
+          pnpm build
       - name: Test Linux with a real isolated session keyring
         run: |
           dbus-run-session -- bash -euc '
@@ -93,11 +94,11 @@ jobs:
           test -x squashfs-root/usr/bin/discord-tunnel-sing-box
           squashfs-root/usr/bin/discord-tunnel-sing-box version
           set +e
-          dbus-run-session -- xvfb-run -a timeout 15s "$image" --software-render > linux-startup.log 2>&1
+          dbus-run-session -- xvfb-run -a timeout 40s "$image" --software-render --smoke-test > linux-startup.log 2>&1
           status=$?
           set -e
           cat linux-startup.log
-          test "$status" = 124
+          test "$status" = 0
       - name: Generate checksums
         run: |
           mkdir -p linux-artifacts

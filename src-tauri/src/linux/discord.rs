@@ -142,7 +142,18 @@ fn cached_binaries(root: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
-            if !["discord", "discordptb", "discordcanary"].contains(&name.as_str()) {
+            if ![
+                "discord",
+                "discordptb",
+                "discordcanary",
+                ".discord-wrapped",
+                ".discordptb-wrapped",
+                ".discordcanary-wrapped",
+                "vesktop",
+                ".vesktop-wrapped",
+            ]
+            .contains(&name.as_str())
+            {
                 continue;
             }
             if let Some(exe) = executable(&entry.path()).filter(|p| p.starts_with(&root)) {
@@ -206,6 +217,24 @@ pub fn detect_installations() -> Vec<DiscordInstallation> {
             }
         }
     }
+    // Nix wrappers and the real Electron runtime often live in the same
+    // immutable store output. Search only that output, with the same limits.
+    let nix_runtimes: Vec<_> = candidates
+        .iter()
+        .flat_map(|(label, p)| {
+            let path = p.canonicalize().ok();
+            let root = path.as_ref().and_then(|p| {
+                p.ancestors()
+                    .find(|a| a.parent() == Some(Path::new("/nix/store")))
+            });
+            root.map(cached_binaries)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|p| (*label, p))
+                .collect::<Vec<_>>()
+        })
+        .collect();
+    candidates.extend(nix_runtimes);
     // Prefer real binaries over distro wrapper scripts, and de-duplicate symlinks.
     let mut seen = HashSet::new();
     let mut found = vec![];

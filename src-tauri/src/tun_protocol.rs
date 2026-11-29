@@ -57,11 +57,9 @@ pub fn validate_tun_request(req: &TunHelperRequest) -> Result<(), String> {
                 || wg.endpoint_port == 0
                 || wg.addresses.is_empty()
                 || wg.allowed_ips.is_empty()
-                || wg.addresses.len() > 64
-                || wg.allowed_ips.len() > 256
                 || !wg.addresses.iter().all(|s| cidr(s))
                 || !wg.allowed_ips.iter().all(|s| cidr(s))
-                || wg.mtu.is_some_and(|m| !(576..=9000).contains(&m))
+                || wg.mtu.is_some_and(|m| m < 576)
             {
                 return Err(invalid());
             }
@@ -84,7 +82,7 @@ mod tests {
             endpoint: TunEndpointPayload::WireGuard {
                 wg: WireGuardConfig {
                     private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
-                    public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+                    public_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=".into(),
                     addresses: vec!["10.2.0.2/32".into()],
                     dns: vec![],
                     mtu: Some(1280),

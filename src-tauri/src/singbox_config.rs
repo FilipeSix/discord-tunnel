@@ -27,7 +27,7 @@ pub const DISCORD_PROCESS_NAMES: &[&str] = &[
     "Vesktop",
 ];
 #[cfg(target_os = "linux")]
-pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?/|^/snap/discord/|^/app/discord/|/[Vv]esktop/";
+pub const DISCORD_UPDATE_PATH_REGEX: &str = r"^(/opt|/usr/lib|/usr/lib64|/usr/share)/[Dd]iscord(PTB|Canary|-ptb|-canary)?/|^/snap/discord/|^/app/discord/|/[Vv]esktop/|^/nix/store/[^/]+-([Dd]iscord|[Vv]esktop)[^/]*/";
 
 pub const DISCORD_DOMAIN_SUFFIXES: &[&str] = &[
     "discord.com",

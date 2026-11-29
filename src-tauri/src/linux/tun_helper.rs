@@ -532,7 +532,7 @@ mod tests {
         .unwrap();
         let wg = crate::wireguard::WireGuardConfig {
             private_key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=".into(),
-            public_key: "BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=".into(),
+            public_key: "AQIDBAUGBwgJCgsMDQ4PEBESExQVFhcYGRobHB0eHyA=".into(),
             addresses: vec!["10.77.0.2/32".into()],
             dns: vec![],
             mtu: Some(1280),

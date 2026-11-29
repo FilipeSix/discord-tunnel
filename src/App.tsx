@@ -68,6 +68,12 @@ export default function App({ api = tauriApi }: AppProps) {
   }
 
   useEffect(() => {
+    if (settings.platform !== 'linux' || !api.frontendReady) return;
+    const frame = requestAnimationFrame(() => { void api.frontendReady?.().catch(() => {}); });
+    return () => cancelAnimationFrame(frame);
+  }, [api, settings.platform]);
+
+  useEffect(() => {
     let active = true;
     const listeners: (() => void)[] = [];
     let latestEvent: TunnelState | undefined;

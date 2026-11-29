@@ -47,6 +47,14 @@ use wireguard::parse_wireguard_conf;
 const STATE_EVENT: &str = "tunnel-state-changed";
 const MAX_WIREGUARD_FILE_BYTES: u64 = 256 * 1024;
 
+/// CI startup probe: only an explicit CLI invocation may exit after React boot.
+#[tauri::command]
+fn frontend_ready(app: AppHandle) {
+    if cfg!(target_os = "linux") && std::env::args().any(|a| a == "--smoke-test") {
+        app.exit(0);
+    }
+}
+
 /// Redacted settings DTO exposed to the WebView — never sends raw WireGuard PrivateKey into JS.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -898,6 +906,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            frontend_ready,
             get_state,
             get_settings,
             save_settings,
