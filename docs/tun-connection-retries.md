@@ -12,12 +12,23 @@ HTTPS incluem EOF no handshake e timeout. Isso comprova a falha da verificação
 nessa rota, sem identificar sozinho se a causa final é servidor, DNS remoto ou
 rede. O tráfego mostrado de outros aplicativos usa direct-out.
 
-O relato confirma mídia nos ambientes do usuário; não registra distribuição,
-desktop, duração, transporte de cada teste ou toda a matriz de aceitação. Ele
-não substitui esses registros nem promove automaticamente a versão a estável.
+Um segundo diagnóstico, da instalação 0.5.0, registra `endpoint is not ready yet`
+em todas as verificações feitas logo após o SOCKS local iniciar. A sonda estar
+escutando não comprova que o OpenVPN terminou de negociar. Dois ciclos de falhas
+rápidas encerravam a tentativa em poucos segundos, sem aguardar essa prontidão.
+
+O usuário confirmou voz e tela funcionando no Windows e no Linux e informou
+Arch Linux com 30 minutos de teste. Desktop, instalação do Discord e transporte
+de cada teste não foram especificados. O relato não comprova toda a matriz de
+aceitação nem promove automaticamente a versão a estável.
 
 ## Comportamento corrigido
 
+- Depois de o SOCKS iniciar, a verificação de saída tem uma janela de até 40
+  segundos para o endpoint ficar utilizável, com pausas de dois segundos entre
+  falhas rápidas. Uma resposta válida aceita a conexão imediatamente. O limite
+  cobre também um verificador que fica pendente; cancelar continua interrompendo
+  a operação. Uma saída BR é rejeitada imediatamente, sem consumir essa janela.
 - Quick em Proxy e TUN tenta até três candidatos por clique, na ordem selecionada.
 - Falha ao resolver o peer ou verificar a saída permite passar ao próximo servidor.
 - A saída continua exigindo um IP público fora do Brasil. A verificação não é
@@ -43,7 +54,9 @@ voluntário indisponível nem garante que haverá algum candidato utilizável.
 Regressões automatizadas cobrem rotação após falha de verificação, limpeza do
 processo/configuração antes da próxima tentativa, limite de três candidatos,
 preservação do último diagnóstico, cancelamento e interrupção em erros de
-autorização/configuração. No Windows, um processo comum descartável também
+autorização/configuração. Também cobrem EOFs rápidos seguidos de saída válida,
+limite de tempo da inicialização, verificador pendente e rejeição imediata de
+saída BR. No Windows, um processo comum descartável também
 simula um helper que não confirma encerramento; nenhuma elevação é executada
 nesses testes. A matriz de CI continua verificando Windows, Linux x64/ARM64 e
 empacotamento nativo.

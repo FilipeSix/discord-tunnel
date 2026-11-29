@@ -2034,7 +2034,46 @@ async fn verify_exit_ip_via_socks5(
     socks_port: u16,
     auth: Option<(&str, &str)>,
 ) -> Result<(IpCheckResult, u64), String> {
-    check_exit_ip(socks_port, auth, 2, 8).await
+    // A listening SOCKS socket only proves that sing-box started. OpenVPN can
+    // still be negotiating and reject requests immediately with EOF/not-ready.
+    // Give the endpoint a bounded startup window instead of counting two fast
+    // failures as a fully initialized but unusable tunnel.
+    wait_for_verified_exit(Duration::from_secs(40), Duration::from_secs(2), || {
+        check_exit_ip_detail(socks_port, auth, 1, 8)
+    })
+    .await
+}
+
+async fn wait_for_verified_exit<F, Fut>(
+    budget: Duration,
+    interval: Duration,
+    mut check: F,
+) -> Result<(IpCheckResult, u64), String>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<(IpCheckResult, u64), ExitIpError>>,
+{
+    let deadline = tokio::time::Instant::now() + budget;
+    let mut last_error = "O endpoint ainda não respondeu à verificação de saída.".to_string();
+    loop {
+        match tokio::time::timeout_at(deadline, check()).await {
+            Ok(Ok(result)) => return Ok(result),
+            Ok(Err(ExitIpError::BrazilIp(message))) => return Err(message),
+            Ok(Err(ExitIpError::InvalidResponse(message))) => last_error = message,
+            Err(_) => break,
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        tokio::time::sleep_until((now + interval).min(deadline)).await;
+        if tokio::time::Instant::now() >= deadline {
+            break;
+        }
+    }
+    Err(format!(
+        "O túnel não ficou pronto no tempo limite. Último diagnóstico: {last_error}"
+    ))
 }
 
 async fn check_exit_ip(
@@ -2043,7 +2082,19 @@ async fn check_exit_ip(
     rounds: usize,
     timeout_secs: u64,
 ) -> Result<(IpCheckResult, u64), String> {
-    let client = socks_client(socks_port, auth, timeout_secs)?;
+    check_exit_ip_detail(socks_port, auth, rounds, timeout_secs)
+        .await
+        .map_err(ExitIpError::into_message)
+}
+
+async fn check_exit_ip_detail(
+    socks_port: u16,
+    auth: Option<(&str, &str)>,
+    rounds: usize,
+    timeout_secs: u64,
+) -> Result<(IpCheckResult, u64), ExitIpError> {
+    let client =
+        socks_client(socks_port, auth, timeout_secs).map_err(ExitIpError::InvalidResponse)?;
 
     let endpoints = ["https://ipinfo.io/json", "https://api.country.is/"];
     let mut failures = Vec::new();
@@ -2066,7 +2117,7 @@ async fn check_exit_ip(
                     match read_response_limited(resp, MAX_GEOIP_BYTES).await {
                         Ok(body) => match classify_exit_ip_response(&body) {
                             Ok(res) => return Ok((res, start.elapsed().as_millis() as u64)),
-                            Err(ExitIpError::BrazilIp(msg)) => return Err(msg),
+                            Err(error @ ExitIpError::BrazilIp(_)) => return Err(error),
                             Err(ExitIpError::InvalidResponse(msg)) => last_err = msg,
                         },
                         Err(e) => last_err = format!("Falha ao ler resposta de IP: {e}"),
@@ -2082,7 +2133,7 @@ async fn check_exit_ip(
             failures.push(format!("{url}: {last_err}"));
         }
     }
-    Err(format!("Não foi possível confirmar o IP de saída. O servidor VPN, a rota ou os verificadores podem estar indisponíveis. Tente outro servidor. Diagnóstico: {}", failures.join(" | ")))
+    Err(ExitIpError::InvalidResponse(format!("Não foi possível confirmar o IP de saída. O servidor VPN, a rota ou os verificadores podem estar indisponíveis. Tente outro servidor. Diagnóstico: {}", failures.join(" | "))))
 }
 
 async fn discord_https_reachable(port: u16, auth: Option<(&str, &str)>) -> bool {
@@ -2293,6 +2344,80 @@ mod tests {
         {
             Command::new("/bin/false")
         }
+    }
+
+    #[tokio::test]
+    async fn startup_waits_through_fast_eof_until_foreign_exit_is_verified() {
+        let attempts = AtomicU64::new(0);
+        let started = Instant::now();
+        let (exit, latency) =
+            wait_for_verified_exit(Duration::from_secs(2), Duration::from_millis(15), || {
+                let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(if attempt < 2 {
+                    Err(ExitIpError::InvalidResponse(
+                        "unexpected EOF during handshake: endpoint is not ready yet".into(),
+                    ))
+                } else {
+                    Ok((
+                        IpCheckResult {
+                            ip: "198.51.100.2".into(),
+                            country: "US".into(),
+                        },
+                        45,
+                    ))
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert_eq!(exit.country, "US");
+        assert_eq!(latency, 45);
+    }
+
+    #[tokio::test]
+    async fn startup_timeout_retains_diagnostic_without_spinning_on_fast_failures() {
+        let attempts = AtomicU64::new(0);
+        let error =
+            wait_for_verified_exit(Duration::from_millis(80), Duration::from_millis(20), || {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err(ExitIpError::InvalidResponse(
+                    "ipinfo.io and api.country.is: endpoint is not ready yet".into(),
+                )))
+            })
+            .await
+            .unwrap_err();
+        assert!(error.contains("tempo limite"));
+        assert!(error.contains("ipinfo.io and api.country.is"));
+        assert!(attempts.load(Ordering::SeqCst) <= 4);
+    }
+
+    #[tokio::test]
+    async fn startup_budget_also_bounds_a_verifier_that_never_returns() {
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            wait_for_verified_exit(
+                Duration::from_millis(30),
+                Duration::from_millis(10),
+                std::future::pending,
+            ),
+        )
+        .await
+        .expect("startup budget must bound the entire check");
+        assert!(result.unwrap_err().contains("tempo limite"));
+    }
+
+    #[tokio::test]
+    async fn startup_rejects_brazil_immediately_without_waiting_for_another_response() {
+        let attempts = AtomicU64::new(0);
+        let error = wait_for_verified_exit(Duration::from_secs(40), Duration::from_secs(2), || {
+            attempts.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Err(ExitIpError::BrazilIp("IP do Brasil (BR)".into())))
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(error, "IP do Brasil (BR)");
     }
 
     #[tokio::test]
