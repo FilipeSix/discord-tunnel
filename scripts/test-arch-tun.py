@@ -22,6 +22,15 @@ def ip(*args, check=True):
 def rules(family):
     return json.loads(ip('-j', family, 'rule', 'show').stdout)
 
+def receive_exact(sock, length):
+    data = b''
+    while len(data) < length:
+        part = sock.recv(length - len(data))
+        if not part:
+            return None
+        data += part
+    return data
+
 assert json.loads(ip('-j', '-4', 'route', 'show', 'default').stdout) == [], 'Network must be isolated'
 ip('link', 'set', 'lo', 'up')
 ip('link', 'add', 'test-uplink', 'type', 'dummy')
@@ -100,7 +109,7 @@ for mode in ('stop', 'gui-crash', 'engine-crash'):
                 assert secret.encode() not in cmdline, 'Credential in cmdline'
         with socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
             sock.sendall(bytes([5, 1, 0]))
-            assert sock.recv(2) == bytes([5, 255]), 'Unauthenticated probe accepted'
+            assert receive_exact(sock, 2) == bytes([5, 255]), 'Unauthenticated probe accepted'
         # SOCKS may optimistically acknowledge a request before routing it.
         # Use a listening destination and verify no real connection reaches it.
         with socket.socket() as destination, socket.create_connection(('127.0.0.1', port), timeout=2) as sock:
@@ -109,19 +118,30 @@ for mode in ('stop', 'gui-crash', 'engine-crash'):
             destination.settimeout(.5)
             target_port = destination.getsockname()[1]
             sock.sendall(bytes([5, 1, 2]))
-            assert sock.recv(2) == bytes([5, 2])
+            assert receive_exact(sock, 2) == bytes([5, 2])
             user, pw = b'probe', password.encode()
             sock.sendall(bytes([1, len(user)]) + user + bytes([len(pw)]) + pw)
-            assert sock.recv(2) == bytes([1, 0])
+            assert receive_exact(sock, 2) == bytes([1, 0])
             sock.sendall(bytes([5, 1, 0, 1, 127, 0, 0, 1]) + target_port.to_bytes(2, 'big'))
             try:
-                reply = sock.recv(10)
+                reply = receive_exact(sock, 4)
                 if reply and reply[1] == 0:
+                    if reply[3] == 1:
+                        bound = receive_exact(sock, 6)
+                    elif reply[3] == 4:
+                        bound = receive_exact(sock, 18)
+                    elif reply[3] == 3:
+                        size = receive_exact(sock, 1)
+                        bound = receive_exact(sock, size[0] + 2) if size else None
+                    else:
+                        raise AssertionError('Invalid SOCKS bound address')
+                    if bound is None:
+                        raise ConnectionResetError('Private destination stream closed')
                     sock.sendall(b'ARCH_PRIVATE_DESTINATION_TEST')
                     # The route rejection closes the data stream, despite the
                     # optimistic SOCKS handshake response.
                     assert sock.recv(1) == b'', 'Private destination stream remained usable'
-            except ConnectionResetError:
+            except (ConnectionResetError, BrokenPipeError):
                 pass
             try:
                 connection, _ = destination.accept()
