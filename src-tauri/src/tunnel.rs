@@ -46,6 +46,53 @@ const VPNGATE_CACHE_TTL: Duration = Duration::from_secs(180);
 const MAX_VPNGATE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_GEOIP_BYTES: usize = 16 * 1024;
 
+/// Only endpoint failures may rotate servers. Authorization, local setup and
+/// cancellation must stop without opening another elevation prompt.
+#[derive(Debug)]
+enum AttemptError {
+    NextServer(String),
+    Stop(String),
+}
+
+impl From<String> for AttemptError {
+    fn from(message: String) -> Self {
+        Self::Stop(message)
+    }
+}
+
+impl From<AttemptError> for String {
+    fn from(error: AttemptError) -> Self {
+        match error {
+            AttemptError::NextServer(message) | AttemptError::Stop(message) => message,
+        }
+    }
+}
+
+async fn try_quick_candidates<S, T, C, F, Fut>(
+    candidates: Vec<S>,
+    cancelled: C,
+    mut attempt: F,
+) -> Result<T, String>
+where
+    C: Fn() -> bool,
+    F: FnMut(usize, usize, S) -> Fut,
+    Fut: std::future::Future<Output = Result<T, AttemptError>>,
+{
+    let max_attempts = candidates.len().min(3);
+    let mut last_error = "Nenhum servidor gratuito respondeu.".to_string();
+    for (index, candidate) in candidates.into_iter().take(max_attempts).enumerate() {
+        if cancelled() {
+            return Err("Conexão cancelada.".into());
+        }
+        match attempt(index, max_attempts, candidate).await {
+            Ok(connected) => return Ok(connected),
+            Err(AttemptError::NextServer(message)) => last_error = message,
+            Err(AttemptError::Stop(message)) => return Err(message),
+        }
+    }
+    Err(last_error)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum TunnelState {
@@ -442,6 +489,22 @@ impl ActiveProcess {
             #[cfg(windows)]
             ActiveProcess::ElevatedTun { process_handle, .. } => process_handle.is_signaled(),
         }
+    }
+}
+
+/// Do not start another privileged helper while the previous session might
+/// still own its TUN interface or routing rules.
+fn stop_failed_attempt(mut active: ActiveProcess, message: String) -> AttemptError {
+    // Keep the connection operation locked until shutdown finishes. Detached
+    // cleanup would let a cancelled click overlap a new privileged session.
+    active.terminate();
+    let stopped = active.has_exited();
+    if stopped {
+        AttemptError::NextServer(message)
+    } else {
+        AttemptError::Stop(format!(
+            "{message} Não foi possível confirmar o encerramento do túnel anterior; a troca automática foi interrompida."
+        ))
     }
 }
 
@@ -1396,104 +1459,118 @@ impl TunnelManager {
             .await?;
         }
 
-        let attempt_cap = match settings.transport {
-            TransportMode::Proxy => 3,
-            TransportMode::Tun => 1,
-        };
-        let max_attempts = candidates.len().min(attempt_cap);
-        let mut last_err = "Nenhum servidor gratuito respondeu.".to_string();
-
-        for (idx, server) in candidates.into_iter().take(max_attempts).enumerate() {
-            if self.generation.load(Ordering::SeqCst) != gen {
-                return Err("Conexão cancelada.".to_string());
-            }
-            self.inner
-                .lock()
-                .await
-                .tried_hosts
-                .push(server.hostname.clone());
-
-            self.set_state(
-                TunnelState::Connecting {
-                    step: format!(
-                        "Conectando em {} ({}) [tentativa {}/{}]...",
-                        server.hostname,
-                        server.country_short,
-                        idx + 1,
-                        max_attempts
-                    ),
-                },
-                on_state,
-            )
-            .await;
-
-            let port = self.connection_port(settings.transport).await?;
-
-            let launch_res = match settings.transport {
-                TransportMode::Proxy => {
-                    let peer = resolve_openvpn_peer(&server.openvpn).await?;
-                    let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
-                        listen_port: port,
-                        ovpn: &peer,
-                    });
-                    self.launch_proxy_and_verify(
-                        singbox,
-                        binaries_dir,
-                        runtime_dir,
-                        &cfg,
-                        port,
-                        settings.mode,
-                        &server.hostname,
-                        (&server.openvpn.server, server.openvpn.server_port),
-                        Some(server.ping_ms as u64),
-                        gen,
-                        idx,
-                    )
+        try_quick_candidates(
+            candidates,
+            || self.generation.load(Ordering::SeqCst) != gen,
+            |idx, max_attempts, server| async move {
+                self.inner
+                    .lock()
                     .await
-                }
-                TransportMode::Tun => {
-                    let peer_ip = resolve_peer_ip(&server.openvpn.server).await?;
-                    self.launch_tun_and_verify(
-                        TunEndpointPayload::OpenVpn {
-                            ovpn: server.openvpn.clone(),
-                        },
-                        &peer_ip,
-                        port,
-                        settings.mode,
-                        &server.hostname,
-                        (&peer_ip, server.openvpn.server_port),
-                        Some(server.ping_ms as u64),
-                        gen,
-                        settings,
-                    )
-                    .await
-                }
-            };
+                    .tried_hosts
+                    .push(server.hostname.clone());
 
-            match launch_res {
-                Ok(connected) => {
-                    if let TunnelState::Connected { latency_ms, .. } = &connected {
-                        self.record_quality(&server.hostname, Some(*latency_ms))
-                            .await;
-                    }
-                    self.set_state(connected.clone(), on_state).await;
-                    return Ok(connected);
-                }
-                Err(err) => {
-                    self.record_quality(&server.hostname, None).await;
-                    let mut guard = self.inner.lock().await;
-                    guard
-                        .events
-                        .push(format!("[{}] {}: {}", now_secs(), server.hostname, err));
-                    if guard.events.len() > 100 {
-                        guard.events.remove(0);
-                    }
-                    last_err = err;
-                }
-            }
-        }
+                self.set_state(
+                    TunnelState::Connecting {
+                        step: format!(
+                            "Conectando em {} ({}) [tentativa {}/{}]...",
+                            server.hostname,
+                            server.country_short,
+                            idx + 1,
+                            max_attempts
+                        ),
+                    },
+                    on_state,
+                )
+                .await;
 
-        Err(last_err)
+                let port = self.connection_port(settings.transport).await?;
+
+                // DNS/peer failures belong to this candidate, not the whole click.
+                let launch_res = async {
+                    match settings.transport {
+                        TransportMode::Proxy => {
+                            let peer = resolve_openvpn_peer(&server.openvpn)
+                                .await
+                                .map_err(AttemptError::NextServer)?;
+                            let cfg = build_singbox_config(SingboxMode::OpenVpnProxy {
+                                listen_port: port,
+                                ovpn: &peer,
+                            });
+                            self.launch_proxy_and_verify(
+                                singbox,
+                                binaries_dir,
+                                runtime_dir,
+                                &cfg,
+                                port,
+                                settings.mode,
+                                &server.hostname,
+                                (&server.openvpn.server, server.openvpn.server_port),
+                                Some(server.ping_ms as u64),
+                                gen,
+                                idx,
+                            )
+                            .await
+                        }
+                        TransportMode::Tun => {
+                            let peer_ip = resolve_peer_ip(&server.openvpn.server)
+                                .await
+                                .map_err(AttemptError::NextServer)?;
+                            self.launch_tun_and_verify(
+                                TunEndpointPayload::OpenVpn {
+                                    ovpn: server.openvpn.clone(),
+                                },
+                                &peer_ip,
+                                port,
+                                settings.mode,
+                                &server.hostname,
+                                (&peer_ip, server.openvpn.server_port),
+                                Some(server.ping_ms as u64),
+                                gen,
+                                settings,
+                            )
+                            .await
+                        }
+                    }
+                }
+                .await;
+
+                match launch_res {
+                    Ok(connected) => {
+                        if let TunnelState::Connected { latency_ms, .. } = &connected {
+                            self.record_quality(&server.hostname, Some(*latency_ms))
+                                .await;
+                        }
+                        self.set_state(connected.clone(), on_state).await;
+                        Ok(connected)
+                    }
+                    Err(err) => {
+                        if self.generation.load(Ordering::SeqCst) != gen {
+                            return Err(AttemptError::Stop("Conexão cancelada.".into()));
+                        }
+                        if matches!(&err, AttemptError::NextServer(_)) {
+                            self.record_quality(&server.hostname, None).await;
+                        }
+                        let message = match &err {
+                            AttemptError::NextServer(message) | AttemptError::Stop(message) => {
+                                message
+                            }
+                        };
+                        let mut guard = self.inner.lock().await;
+                        guard.events.push(format!(
+                            "[{}] {}: {}",
+                            now_secs(),
+                            server.hostname,
+                            message
+                        ));
+                        if guard.events.len() > 100 {
+                            guard.events.remove(0);
+                        }
+                        Err(err)
+                    }
+                }
+            },
+        )
+        .await
     }
 
     async fn connect_wireguard(
@@ -1583,7 +1660,7 @@ impl TunnelManager {
         reported_ping_ms: Option<u64>,
         gen: u64,
         attempt: usize,
-    ) -> Result<TunnelState, String> {
+    ) -> Result<TunnelState, AttemptError> {
         let session_id = format!("{gen}-{attempt}");
         let log_path = runtime_dir.join(format!("singbox-{session_id}.log"));
         cleanup_old_logs(runtime_dir, &log_path);
@@ -1623,7 +1700,7 @@ impl TunnelManager {
         reported_ping_ms: Option<u64>,
         gen: u64,
         settings: &AppSettings,
-    ) -> Result<TunnelState, String> {
+    ) -> Result<TunnelState, AttemptError> {
         {
             let probe_password = random_hex_token(16)?;
             let probe = ProbeConfig {
@@ -1687,7 +1764,7 @@ impl TunnelManager {
         _ping_target: (&str, u16),
         _reported_ping_ms: Option<u64>,
         gen: u64,
-    ) -> Result<TunnelState, String> {
+    ) -> Result<TunnelState, AttemptError> {
         let mut ready = false;
         // Allow time for the Linux desktop authentication agent. Cancellation
         // remains checked every 400 ms, including while its prompt is visible.
@@ -1699,11 +1776,17 @@ impl TunnelManager {
         for _ in 0..attempts {
             if self.generation.load(Ordering::SeqCst) != gen {
                 active.terminate();
-                return Err("Conexão cancelada.".to_string());
+                return Err(AttemptError::Stop("Conexão cancelada.".into()));
             }
             if active.has_exited() {
+                if transport == TransportMode::Proxy {
+                    return Err(stop_failed_attempt(
+                        active,
+                        "O túnel encerrou antes de concluir a conexão.".into(),
+                    ));
+                }
                 active.terminate();
-                return Err("O túnel encerrou antes de concluir a conexão.".to_string());
+                return Err(AttemptError::Stop("O túnel encerrou antes de concluir a conexão. Se a autorização foi cancelada, clique em conectar para tentar novamente.".into()));
             }
             if TcpStream::connect(("127.0.0.1", probe_port)).await.is_ok() {
                 ready = true;
@@ -1712,28 +1795,36 @@ impl TunnelManager {
             tokio::time::sleep(Duration::from_millis(400)).await;
         }
         if !ready {
+            if transport == TransportMode::Proxy {
+                return Err(stop_failed_attempt(
+                    active,
+                    "Tempo esgotado aguardando o túnel iniciar.".into(),
+                ));
+            }
             active.terminate();
-            return Err("Tempo esgotado aguardando o túnel iniciar.".to_string());
+            return Err(AttemptError::Stop(
+                "Tempo esgotado aguardando o túnel iniciar.".into(),
+            ));
         }
 
         tokio::time::sleep(Duration::from_millis(1200)).await;
 
         if self.generation.load(Ordering::SeqCst) != gen {
             active.terminate();
-            return Err("Conexão cancelada.".to_string());
+            return Err(AttemptError::Stop("Conexão cancelada.".into()));
         }
 
         match verify_exit_ip_via_socks5(probe_port, probe_auth).await {
             Ok((ip_res, http_latency_ms)) => {
                 if self.generation.load(Ordering::SeqCst) != gen {
                     active.terminate();
-                    return Err("Conexão cancelada.".to_string());
+                    return Err(AttemptError::Stop("Conexão cancelada.".into()));
                 }
                 let stats = tokio::select! {
                     biased;
                     _ = self.cancelled(gen) => {
                         active.terminate();
-                        return Err("Conexão cancelada.".into());
+                        return Err(AttemptError::Stop("Conexão cancelada.".into()));
                     },
                     stats = crate::network_quality::discord_samples(probe_port, probe_auth) => stats,
                 };
@@ -1755,7 +1846,7 @@ impl TunnelManager {
                 let mut guard = self.inner.lock().await;
                 if self.generation.load(Ordering::SeqCst) != gen {
                     active.terminate();
-                    return Err("Conexão cancelada.".into());
+                    return Err(AttemptError::Stop("Conexão cancelada.".into()));
                 }
                 guard.route_quality = stats;
                 guard.health_probe = Some(HealthProbe {
@@ -1773,10 +1864,7 @@ impl TunnelManager {
                 }
                 Ok(state)
             }
-            Err(err) => {
-                active.terminate();
-                Err(err)
-            }
+            Err(err) => Err(stop_failed_attempt(active, err)),
         }
     }
 }
@@ -2205,6 +2293,167 @@ mod tests {
         {
             Command::new("/bin/false")
         }
+    }
+
+    #[tokio::test]
+    async fn quick_rotates_after_verification_failure_only_after_cleanup() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = dir.path().join("config-failed-candidate.json");
+        std::fs::write(&config, "private runtime data").unwrap();
+        let config = &config;
+        let connected = try_quick_candidates(
+            vec!["us-first", "us-second", "jp-third"],
+            || false,
+            |index, total, host| async move {
+                assert_eq!(total, 3);
+                if index == 0 {
+                    let job = KillOnCloseJob::new().unwrap();
+                    let child = sleeping_command()
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn()
+                        .unwrap();
+                    job.assign(&child).unwrap();
+                    let active = ActiveProcess::Direct {
+                        child,
+                        _job: job,
+                        session_files: vec![config.clone()],
+                    };
+                    return Err(stop_failed_attempt(
+                        active,
+                        "lookup ipinfo.io: context deadline exceeded".into(),
+                    ));
+                }
+                assert!(
+                    !config.exists(),
+                    "previous session must be cleaned before retry"
+                );
+                Ok(host)
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(connected, "us-second");
+    }
+
+    #[tokio::test]
+    async fn quick_never_retries_authorization_or_local_setup_errors() {
+        for message in [
+            "Permissão de administrador cancelada",
+            "Polkit indisponível",
+            "configuração inválida",
+        ] {
+            let attempts = AtomicU64::new(0);
+            let error = try_quick_candidates(
+                vec![1, 2, 3],
+                || false,
+                |_, _, _| {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    std::future::ready(Err::<(), _>(AttemptError::from(message.to_string())))
+                },
+            )
+            .await
+            .unwrap_err();
+            assert_eq!(error, message);
+            assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn quick_caps_endpoint_failures_at_three_and_keeps_last_diagnostic() {
+        let attempts = AtomicU64::new(0);
+        let error = try_quick_candidates(
+            vec![1, 2, 3, 4, 5],
+            || false,
+            |index, total, host| {
+                assert_eq!(total, 3);
+                assert_eq!(host, index + 1);
+                attempts.fetch_add(1, Ordering::SeqCst);
+                std::future::ready(Err::<(), _>(AttemptError::NextServer(format!(
+                    "DNS timeout: server {host}"
+                ))))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
+        assert_eq!(error, "DNS timeout: server 3");
+    }
+
+    #[tokio::test]
+    async fn quick_cancellation_between_candidates_prevents_next_elevation() {
+        let cancelled = AtomicBool::new(false);
+        let attempts = AtomicU64::new(0);
+        let error = try_quick_candidates(
+            vec![1, 2, 3],
+            || cancelled.load(Ordering::SeqCst),
+            |_, _, _| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                cancelled.store(true, Ordering::SeqCst);
+                std::future::ready(Err::<(), _>(AttemptError::NextServer("DNS timeout".into())))
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(error.contains("cancelada"));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn tun_helper_exit_before_probe_readiness_stops_without_retry() {
+        let manager = TunnelManager::new();
+        let job = KillOnCloseJob::new().unwrap();
+        let child = failing_command()
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+        let active = ActiveProcess::Direct {
+            child,
+            _job: job,
+            session_files: vec![],
+        };
+        let error = manager
+            .wait_and_verify_active(
+                active,
+                pick_free_loopback_port().unwrap(),
+                None,
+                TunnelMode::Quick,
+                TransportMode::Tun,
+                "denied-helper",
+                ("198.51.100.1", 443),
+                None,
+                0,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, AttemptError::Stop(_)));
+        assert!(manager.inner.lock().await.active.is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_verification_cannot_rotate_if_helper_shutdown_is_unconfirmed() {
+        // An ordinary disposable child models an unresponsive helper. This
+        // test never elevates or creates a TUN/network configuration.
+        let job = KillOnCloseJob::new().unwrap();
+        let mut child = sleeping_command()
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .unwrap();
+        job.assign(&child).unwrap();
+        let handle = unsafe {
+            windows_sys::Win32::System::Threading::OpenProcess(0x0010_0000, 0, child.id())
+        };
+        assert!(!handle.is_null());
+        let active = ActiveProcess::ElevatedTun {
+            ctrl_stream: None,
+            process_handle: OwnedWinHandle(handle),
+        };
+        let error = stop_failed_attempt(active, "DNS timeout".into());
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(matches!(error, AttemptError::Stop(_)));
+        assert!(String::from(error).contains("encerramento do túnel anterior"));
     }
 
     #[tokio::test]
